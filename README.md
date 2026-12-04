@@ -100,7 +100,7 @@ sh tools/build/build_rootfs.sh k49
 
 ```sh
 # 新机型：Ubuntu 的 gcc-arm-linux-gnueabihf，静态链接
-git clone https://github.com/NiLuJe/FBInk && (cd FBInk && git checkout 886f25f && git apply ../patches/fbink-state-dump-args.patch)
+git clone https://github.com/NiLuJe/FBInk && (cd FBInk && git checkout 886f25f && git apply ../patches/fbink-state-dump-args.patch ../patches/fbink-kt7-2026.patch)
 make -C FBInk CROSS_TC=arm-linux-gnueabihf KINDLE=1 MINIMAL=1 IMAGE=1 DRAW=1 staticlib
 arm-linux-gnueabihf-gcc -O2 -static -I FBInk display/epd.c FBInk/Release/libfbink.a -lm -o veradroid-epd
 arm-linux-gnueabihf-gcc -O2 -static input/vinput.c -o veradroid-input

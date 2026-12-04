@@ -1,0 +1,33 @@
+FBInk v1.25.0-543-g886f25f1: add Kindle Basic 2026 (KT7 / Prosecco / Platpo8)
+device IDs to fbink_device_id.c so `fbink -e` reports MT8113 Platpo8 quirks
+and 300 DPI cleanly on real hardware.
+
+diff --git a/fbink_device_id.c b/fbink_device_id.c
+index dfa8304c..b4426491 100644
+--- a/fbink_device_id.c
++++ b/fbink_device_id.c
+@@ -349,6 +349,24 @@ static bool
+ 			strtcpy(deviceQuirks.deviceCodename, "Sangria", sizeof(deviceQuirks.deviceCodename));
+ 			strtcpy(deviceQuirks.devicePlatform, "Bellatrix4", sizeof(deviceQuirks.devicePlatform));
+ 			return true;
++		case 0x14DAu:    // KT7 (Kindle Basic 2026 / Prosecco)
++		case 0x14DBu:
++		case 0x14DCu:
++		case 0x14DDu:
++		case 0x17C5u:
++		case 0x17C6u:
++		case 0x1A36u:
++		case 0x1A37u:
++		case 0x1A38u:
++		case 0x1A39u:
++			deviceQuirks.isMTK              = true;
++			deviceQuirks.isKindleBellatrix4 = true;
++			deviceQuirks.hasEclipseWfm      = true;
++			deviceQuirks.screenDPI          = 300U;
++			strtcpy(deviceQuirks.deviceName, "Basic 6", sizeof(deviceQuirks.deviceName));
++			strtcpy(deviceQuirks.deviceCodename, "Prosecco", sizeof(deviceQuirks.deviceCodename));
++			strtcpy(deviceQuirks.devicePlatform, "Platpo8", sizeof(deviceQuirks.devicePlatform));
++			return true;
+ 		case 0xFA0u:    // KS2
+ 		case 0xFA1u:
+ 		case 0xFE5u:

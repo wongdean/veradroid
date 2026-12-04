@@ -18,9 +18,11 @@ SYS=/mnt/base-us/system/veradroid
 # 日志在内存盘里：不记 poke（每次触摸一条），超过 64 KB 就截掉前一半
 AL=/dev/shm/veradroid-actions.log
 if [ "$1" != poke ]; then
-    [ "$(wc -c < $AL 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 $AL > $AL.tmp 2>/dev/null && mv -f $AL.tmp $AL; }
+    [ -f "$AL" ] && [ "$(wc -c < $AL 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 $AL > $AL.tmp 2>/dev/null && mv -f $AL.tmp $AL; }
     echo "[$(date +%T)] action $1 $2" >> $AL
 fi
+_m=$(cat "$SYS/model" "$X/model" 2>/dev/null | head -n 1)
+[ -n "$_m" ] && [ -f "$VD/models/$_m.conf" ] && . "$VD/models/$_m.conf"
 [ -f $SYS/settings.conf ] && . $SYS/settings.conf
 # 给宿主的命令（FIFO，宿主没在听也不会卡住这个脚本）
 send() { _p=$(cat $W/cmd.pid 2>/dev/null); [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null || return 0; _k=$(cat $W/cmd.tok 2>/dev/null); ( [ -n "$_k" ] && printf '\n%s %s\n' "$_k" "$1" || echo "$1" ) > $X/ctl/cmd & }   # 没人监听就不发，否则每个手势留下一个永远阻塞的进程。stop / restart 要带宿主的密钥（cmd.sh 的门，审计 r108 #3）；开头的换行把应用留在 FIFO 里的半行截断
@@ -141,7 +143,7 @@ case "$1" in
     clear)  POS=t; run_action "${G_TWO_TAP_ACT:-clear}" ;;      # 双指轻点（veradroid-input 固定发 clear）
     invert) POS=t; run_action "${G_TWO_LONG_ACT:-invert}" ;;    # 双指长按 2 秒（固定发 invert）
     light)  POS=l; step flIntensity "$2" ;;                     # 左半屏上下滑
-    warmth) POS=r; step currentAmberLevel "$2" ;;               # 右半屏上下滑
+    warmth) [ "${HAS_WARMTH:-1}" = 0 ] && exit 0; POS=r; step currentAmberLevel "$2" ;;   # 右半屏上下滑（单冷光机型禁用）
     panel)  POS=t; run_action panel ;;
     tl) POS=tl; run_action "${G_TL:-none}" ;;
     tr) POS=tr; run_action "${G_TR:-none}" ;;

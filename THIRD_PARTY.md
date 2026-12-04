@@ -32,7 +32,7 @@ VeraDroid 自己的代码是 GPL-3.0-or-later（见 `LICENSE`）。
 ### FBInk（GPL-3.0-or-later）
 
 - 上游：https://github.com/NiLuJe/FBInk ，提交 `886f25f`（`v1.25.0-543-g886f25f`）。
-- 本地补丁：`patches/fbink-state-dump-args.patch`。上游 `fbink_state_dump()` 在非 Kobo 构建上少传一个参数，`fbink -e` 在 Kindle 上会段错误；补丁补上这个参数。
+- 本地补丁：`patches/fbink-state-dump-args.patch`（上游 `fbink_state_dump()` 在非 Kobo 构建上少传一个参数，导致 Kindle 上 `fbink -e` 段错误）、`patches/fbink-kt7-2026.patch`（补充 2026 款 Kindle 青春版 KT7 / Prosecco / Platpo8 设备 ID 与硬件参数识别）。
 - 用法：独立的 `fbink` 静态二进制（开机画面、状态文字），以及 `display/epd.c` 静态链接 `libfbink.a`（编译时 `MINIMAL=1 IMAGE=1 DRAW=1`）。
   因此 `veradroid-epd` 整体按 GPL-3.0-or-later 分发。
 - FBInk 源码里自带了一些第三方代码（图像解码、字体等），许可见 FBInk 仓库里的说明文件；本项目没有逐个核对，属于**未确认**。

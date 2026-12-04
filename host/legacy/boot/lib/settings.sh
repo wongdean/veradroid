@@ -88,6 +88,7 @@ settings_defaults() {
     G_TWO_LONG_ACT=invert  # 双指长按 2 秒做什么
     SAVER_EXIT_H=0         # 锁屏（屏保）超过这么多小时，醒来时直接退出 Android 回到 Kindle（不解冻）；0 = 不退出（freeze.sh saver_exit_check）
     KFB_SAVER_TRANS=0      # 透明息屏：1 = 自定义透明 PNG 息屏时不清屏，直接叠加在当前阅读画面上；0 = 先清白底再画（默认）
+    HAS_WARMTH=1           # 默认支持暖光；单冷光机型由 models/<id>.conf 置 0
     KFB_HWC=1              # 系统合成：1 = hwcomposer.kindle（不缩放的图层按行原样拷贝；去掉 libagl 两个三角形之间 1-2 像素的斜线错位）；0 = 软件 GLES。重启 Android 生效
     KFB_HZ=30              # KFB_HWC=1 时的界面帧率 12 / 15 / 20 / 30 / 60（默认 30）。重启 Android 生效
     KFB_DIM=20             # 对话框背后的遮罩压暗百分之几（0-100，hwcomposer 画；off = 交给 GLES）。重启 Android 生效

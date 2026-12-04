@@ -152,7 +152,7 @@ model_prop_fix() {
         cs)  mp_name="Kindle Colorsoft" ;;
         pw5) mp_name="Kindle Paperwhite 5" ;;
         kt6) mp_name="Kindle 2024" ;;
-        kt7) mp_name="Kindle 2025" ;;
+        kt7) mp_name="Kindle 2026" ;;
         ks)  mp_name="Kindle Scribe" ;;
         ks2) mp_name="Kindle Scribe 2" ;;
         ks3) mp_name="Kindle Scribe 3" ;;

@@ -21,6 +21,7 @@ status_write() {
     fl=$(lipc-get-prop $p flIntensity 2>/dev/null)
     flmax=$(lipc-get-prop $p flMaxIntensity 2>/dev/null)
     warm=$(lipc-get-prop $p currentAmberLevel 2>/dev/null)
+    [ "${HAS_WARMTH:-1}" = 0 ] && warm=
     wifi=$(wifi_state)
     slp=$(lipc-get-prop $p screenSaverTimeout 2>/dev/null)
     lan=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
