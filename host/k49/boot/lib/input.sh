@@ -40,6 +40,7 @@ input_touch_start() {
                 return 0
             fi ;;
     esac
+    [ -e /dev/uinput ] || ln -s /dev/input/uinput /dev/uinput 2>/dev/null || true
     chmod 666 /dev/input/uinput /dev/uinput 2>/dev/null
     : > $W/input.log
     if [ "$KFB_GESTURES" = 0 ]; then touch $W/nogestures; else rm -f $W/nogestures; fi

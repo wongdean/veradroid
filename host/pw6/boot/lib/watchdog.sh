@@ -17,7 +17,14 @@ diag_save() {
         echo "cmdline=$(cat /proc/cmdline 2>/dev/null)"
         echo "soc=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\0' ' ')"
         echo "fb=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)"
-        _dbat=; for _bp in /sys/class/power_supply/*; do [ "$(cat "$_bp/type" 2>/dev/null)" = Battery ] && _dbat=$(cat "$_bp/capacity" 2>/dev/null) && [ -n "$_dbat" ] && break; done
+        _dbat=; _dhst=
+        for _bp in /sys/class/power_supply/*; do [ "$(cat "$_bp/type" 2>/dev/null)" = Battery ] && [ -r "$_bp/status" ] && { _dhst=1; break; }; done
+        for _bp in /sys/class/power_supply/*; do
+            [ "$(cat "$_bp/type" 2>/dev/null)" = Battery ] || continue
+            [ -n "$_dhst" ] && [ ! -r "$_bp/status" ] && continue
+            _dc=$(cat "$_bp/capacity" 2>/dev/null)
+            case "$_dc" in ''|*[!0-9]*) ;; *) [ "$_dc" -le 100 ] 2>/dev/null && { _dbat=$_dc; break; } ;; esac
+        done
         [ -n "$_dbat" ] || _dbat=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
         echo "battery=$_dbat"
     } > $d/README.txt 2>/dev/null
@@ -331,10 +338,18 @@ bat_poke_tick() {
     bp_now=$(cut -d. -f1 ${BAT_UPTIME:-/proc/uptime})
     [ $((bp_now - ${BAT_POKE_T:-0})) -ge ${BAT_POKE_S:-180} ] || return 0
     BAT_POKE_T=$bp_now
+    bp_st=
+    for bp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
+        [ "$(cat $bp_d/type 2>/dev/null)" = Battery ] && [ -r $bp_d/status ] && { bp_st=1; break; }
+    done
     for bp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
         [ "$(cat $bp_d/type 2>/dev/null)" = Battery ] && [ -w $bp_d/uevent ] || continue
         # Oasis 2/3 & KPW4 max77796-battery/uevent 有 31 行属性（加内核头尾 35 对），原生 powerd parse_uevent 固定 32 槽无边界检查，写 change 会堆越界 SIGABRT
         [ "$(wc -l < $bp_d/uevent 2>/dev/null || echo 0)" -ge 28 ] && continue
+        bp_c=$(cat $bp_d/capacity 2>/dev/null)
+        case "$bp_c" in ''|*[!0-9]*) bp_c= ;; esac
+        [ -n "$bp_c" ] && [ "$bp_c" -gt 100 ] 2>/dev/null && continue
+        [ -n "$bp_st" ] && [ ! -r $bp_d/status ] && continue
         echo change > $bp_d/uevent 2>/dev/null
     done
     return 0

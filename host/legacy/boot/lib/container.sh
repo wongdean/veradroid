@@ -382,6 +382,7 @@ container_start() {
     echo 0 > /proc/self/oom_score_adj 2>/dev/null
     alarmfix_prepare      # AlarmManager 的 timerfd（run_in_ns 绑进去）
     sysfont_prepare       # 系统字体：生成 $W/sysfont（run_in_ns 绑进去）
+    [ -d "$X" ] && type settings_publish >/dev/null 2>&1 && settings_publish
     fstrim_defuse
     appdata_owner_fix      # VeraHome 的数据目录属主要和 packages.list 一致，否则 installd 不让它有数据目录
     type saver_tree_fix >/dev/null 2>&1 && saver_tree_fix     # 屏保文件夹 / 转换缓存的主人（桌面 uid 变了、被 root 动过），saver.sh
@@ -408,7 +409,7 @@ container_start() {
     [ -d $FZ ] && freezer_leave
     P=
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        read -r P _ < /proc/$UPID/task/$UPID/children 2>/dev/null
+        [ -r /proc/$UPID/task/$UPID/children ] && read -r P _ < /proc/$UPID/task/$UPID/children 2>/dev/null || P=$(pgrep -P "$UPID" 2>/dev/null | head -n 1)
         [ -n "$P" ] && break
         usleep 200000
     done
@@ -552,6 +553,20 @@ run_in_ns() {
     for d in sys/fs/selinux sys/fs/bpf sys/fs/pstore sys/kernel/tracing; do
         [ -d $R/$d ] && mount -t tmpfs -o ro,size=4k tmpfs $R/$d
     done
+    # 过滤假 Battery 设备（如 KT7 的 battery_info 把额定容量 1040 mAh 填在 capacity 且无 status），
+    # 避免 Android healthd 误用它覆盖真实电量计（如 bd71827_bat）。
+    _psy_has_st=
+    for _bp in $R/sys/class/power_supply/*; do
+        [ "$(cat "$_bp/type" 2>/dev/null)" = Battery ] && [ -r "$_bp/status" ] && { _psy_has_st=1; break; }
+    done
+    for _bp in $R/sys/class/power_supply/*; do
+        [ "$(cat "$_bp/type" 2>/dev/null)" = Battery ] || continue
+        _bcap=$(cat "$_bp/capacity" 2>/dev/null)
+        case "$_bcap" in ''|*[!0-9]*) _bcap= ;; esac
+        if { [ -n "$_bcap" ] && [ "$_bcap" -gt 100 ] 2>/dev/null; } || { [ -n "$_psy_has_st" ] && [ ! -r "$_bp/status" ]; }; then
+            mount -t tmpfs -o ro,size=4k tmpfs "$_bp" 2>/dev/null || true
+        fi
+    done
     # BatteryStatsService 的 KernelWakelockReader 每隔几分钟读 /proc/wakelocks 或 /d/wakeup_sources（/d -> /sys/kernel/debug）；
     # 文件不存在会触发 KernelWakelockReader Slog.wtf，0 字节空文件又会触发 BatteryStatsImpl "All kernel wakelocks had time of zero / were set stale"
     # Slog.wtf（用户诊断 实证：dropbox 积压百余份 wtf）。先 rw 挂载 tmpfs 写入表头+1 条静态占位记录再 remount ro（busybox mount 不支持 ro->remount,rw），双路彻底静音且保持宿主 debugfs 隔离。
@@ -611,7 +626,7 @@ run_in_ns() {
         type media_mount >/dev/null 2>&1 && media_mount   # 用户开启的书 / 媒体目录（VeraDroid-Media）：vfat 在才绑，不在就盖一层只读空目录（media.sh）
         # Kindle 自带字体（宋体/黑体/Bookerly 等）只读绑进 Android，阅读器可以直接选，不复制、不打包
         mkdir -p $R/data/media/0/KindleFonts $R/data/media/0/Fonts
-        [ -d /usr/java/lib/fonts ] && mount --bind /usr/java/lib/fonts $R/data/media/0/KindleFonts
+        [ -d /usr/java/lib/fonts ] && mount --bind /usr/java/lib/fonts $R/data/media/0/KindleFonts && mount -o remount,ro,bind $R/data/media/0/KindleFonts 2>/dev/null || true
         [ -d $VD/fonts ] && mount --bind $VD/fonts $R/data/media/0/Fonts
         chmod 777 $R/data/media/0/Fonts 2>/dev/null
         sysfont_mount        # 系统字体（SYSTEM_FONT）：上面 sysfont_prepare 准备好的才绑

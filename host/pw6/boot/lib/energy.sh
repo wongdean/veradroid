@@ -6,7 +6,20 @@
 #    以后桌面可以据此画按天的耗电、分 Android 前台 / 冻结 / 屏保统计。超过 64 KB 截掉前一半。
 bat_level() {
     b=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
-    case "$b" in ''|*[!0-9]*) b=$(cat /sys/class/power_supply/*/capacity 2>/dev/null | head -1) ;; esac
+    case "$b" in ''|*[!0-9]*)
+        b=
+        for _ep in /sys/class/power_supply/*; do
+            [ "$(cat "$_ep/type" 2>/dev/null)" = Battery ] && [ -r "$_ep/status" ] || continue
+            _ec=$(cat "$_ep/capacity" 2>/dev/null)
+            case "$_ec" in ''|*[!0-9]*) ;; *) [ "$_ec" -le 100 ] 2>/dev/null && { b=$_ec; break; } ;; esac
+        done
+        if [ -z "$b" ]; then
+            for _ec in $(cat /sys/class/power_supply/*/capacity 2>/dev/null); do
+                case "$_ec" in ''|*[!0-9]*) ;; *) [ "$_ec" -le 100 ] 2>/dev/null && { b=$_ec; break; } ;; esac
+            done
+        fi
+        ;;
+    esac
     echo "$b"
 }
 bat_charging() { [ "$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)" = 1 ]; }

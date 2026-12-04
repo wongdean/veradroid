@@ -6,9 +6,17 @@
 # change：healthd 马上重读，面板 700 ms / 2.5 s 的复查就拿到新值。冻结时不写；uevent 属性太多的驱动（max77796，见 watchdog.sh）不写。
 status_bat_poke() {
     { [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; } && return 0
+    _sbp_st=
+    for sbp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
+        [ "$(cat $sbp_d/type 2>/dev/null)" = Battery ] && [ -r $sbp_d/status ] && { _sbp_st=1; break; }
+    done
     for sbp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
         [ "$(cat $sbp_d/type 2>/dev/null)" = Battery ] && [ -w $sbp_d/uevent ] || continue
         [ "$(wc -l < $sbp_d/uevent 2>/dev/null | tr -d " ")" -ge 28 ] 2>/dev/null && continue
+        _sbp_c=$(cat $sbp_d/capacity 2>/dev/null)
+        case "$_sbp_c" in ''|*[!0-9]*) _sbp_c= ;; esac
+        [ -n "$_sbp_c" ] && [ "$_sbp_c" -gt 100 ] 2>/dev/null && continue
+        [ -n "$_sbp_st" ] && [ ! -r $sbp_d/status ] && continue
         echo change > $sbp_d/uevent 2>/dev/null
     done
     return 0

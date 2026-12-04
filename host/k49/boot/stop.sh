@@ -96,7 +96,9 @@ for f in guard watchdog sleep lipc usb cmd boot afterboot slirp shutw compile ao
 done
 for p in $(pgrep -f "lipc-wait-event .*com\.lab126\.hal usbPlugIn,usbPlugOut" 2>/dev/null); do kill $p 2>/dev/null && ps="$ps $p"; done
 for p in $(pgrep -f "^unshare -m -u -i -n -p -f -- sh .*--in-ns" 2>/dev/null); do
-    for c in $(cat /proc/$p/task/$p/children 2>/dev/null) $p; do kill -9 $c 2>/dev/null && ps="$ps $c"; done
+    _ch=$(cat /proc/$p/task/$p/children 2>/dev/null)
+    [ -n "$_ch" ] || _ch=$(pgrep -P "$p" 2>/dev/null)
+    for c in $_ch $p; do kill -9 $c 2>/dev/null && ps="$ps $c"; done
 done
 i=0
 while [ -n "$ps" ] && [ $i -lt 10 ]; do
