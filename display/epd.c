@@ -1649,6 +1649,7 @@ static int img_box(const uint8_t *buf, int w, int h, int *bx0, int *by0, int *bx
     return n;
 }
 /* remember a refresh of the panel rectangle (x, y, w, h) from buf for the quality pass; full = it was a full-quality update */
+static int qp_due(void) { return qpass_ms > 0 && qp_valid && (qp_lowq || qp_n >= 2); }
 static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, int lowq, long long t,
                     int ib_done, int ib_nt, int a0, int b0, int a1, int b1)
 {
@@ -1667,18 +1668,24 @@ static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, in
     a0 += x; a1 += x; b0 += y; b1 += y;
     if (g_tlog)
         fprintf(stderr, "[%lld] epd: picture %dx%d+%d+%d (%d tiles)%s\n", t, a1 - a0, b1 - b0, a0, b0, nt, lowq ? " low quality" : "");
-    if (!qp_valid) { qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_valid = 1; qp_n = 1; qp_lowq = lowq; }
-    else {
-        if (a0 < qp_x1 && a1 > qp_x0 && b0 < qp_y1 && b1 > qp_y0) qp_n++;   /* overlaps a picture refreshed before: a picture loading in steps */
+    if (!qp_valid) { qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_valid = 1; qp_n = 1; qp_lowq = lowq; qp_last = t; return; }
+    int ov = a0 < qp_x1 && a1 > qp_x0 && b0 < qp_y1 && b1 > qp_y0;
+    if (!ov && !qp_due()) {
+        /* previous clean single-pass picture never needed QPASS; replace rather than spanning disjoint updates */
+        qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_n = 1; qp_lowq = lowq; qp_last = t;
+        return;
+    }
+    if (ov) qp_n++;   /* overlaps a picture refreshed before: a picture loading in steps */
+    /* only widen qp_box for an overlapping wave or another lowq region; a clean disjoint picture elsewhere must not expand it */
+    if (ov || lowq) {
         if (a0 < qp_x0) qp_x0 = a0;
         if (b0 < qp_y0) qp_y0 = b0;
         if (a1 > qp_x1) qp_x1 = a1;
         if (b1 > qp_y1) qp_y1 = b1;
         qp_lowq |= lowq;
+        qp_last = t;
     }
-    qp_last = t;
 }
-static int qp_due(void) { return qpass_ms > 0 && qp_valid && (qp_lowq || qp_n >= 2); }
 static long long qp_at(void) { long long d = qp_last + qpass_ms; return d > qp_done + QP_GAP_MS ? d : qp_done + QP_GAP_MS; }
 
 /* returns: 0=refreshed, 1=skipped (panel untouched), <0=error */
@@ -1787,15 +1794,26 @@ after_draw:;
         /* sent while an earlier refresh of the same pixels is still running on the panel: the driver merges the two
            (collision) and the partial waveforms leave pixels between the two pictures */
         int coll = !g_cleaning && qpass_ms > 0 && busy_overlap(x, y, x + w, y + h, t0) > 0;
+        int is_color_cfa = g_color && !saved_cfa;
+        int mtk_gray_swipe = c.is_animated && g_is_mtk && !is_color_cfa && !mono;
+        int pic_coll = coll;
+        if (qpass_ms > 0 && !g_cleaning && ui_mode != 2 && w >= QP_TILE * 2 && h >= QP_TILE * 2) {
+            if (!ib_done) { ib_nt = img_box(buf, w, h, &ib_x0, &ib_y0, &ib_x1, &ib_y1); ib_done = 1; }
+            /* check collision strictly on the picture rect so disjoint UI ripples (button press highlights, status bar) do not trigger QPASS */
+            pic_coll = ib_nt > 0 ? (busy_overlap(x + ib_x0, y + ib_y0, x + ib_x1, y + ib_y1, t0) > 0) : 0;
+        }
         busy_add(x, y, w, h, t0, c.is_animated);
         if (color_du_skip) g_cfa = saved_cfa;
-        {   /* quality pass bookkeeping: REAGL / GLRC16 (sent FULL) and the GC16 / GCC16 FULL flash are full quality; GL16 FULL is full quality
-               only where it stands in for REAGL (4-bit i.MX). 1-bit, swipes and collisions count as low quality. */
+        {   /* quality pass bookkeeping: REAGL / GLRC16 / GC16 / GCC16 FULL, GL16 FULL (i.MX REAGL stand-in), and unobstructed
+               monochrome/SKIP_CFA MTK hardware swipes (GLR16 + P2SW, overriding DU/AUTO unless mono-thresholded) are full quality.
+               1-bit, non-MTK/color swipes, and picture-region collisions count as low quality. */
             int fullq = (c.is_flashing && (c.wfm_mode == WFM_GC16 || c.wfm_mode == WFM_GCC16 ||
                                            c.wfm_mode == WFM_REAGL || c.wfm_mode == WFM_GL16)) ||
                         (c.wfm_mode == WFM_GLRC16 && !coll);
-            int lowq = c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2 || c.is_animated || coll;   /* AUTO picks a 16-gray waveform for gray content itself */
-            qp_note(buf, x, y, w, h, fullq && !c.is_animated, lowq, t0, ib_done, ib_nt, ib_x0, ib_y0, ib_x1, ib_y1);
+            int full_qp = (fullq && !c.is_animated) || (mtk_gray_swipe && !pic_coll);
+            int onebit = (c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && (!mtk_gray_swipe || mono != NULL);
+            int lowq = onebit || (c.is_animated && !mtk_gray_swipe) || pic_coll;   /* AUTO picks a 16-gray waveform for gray content itself */
+            qp_note(buf, x, y, w, h, full_qp, lowq, t0, ib_done, ib_nt, ib_x0, ib_y0, ib_x1, ib_y1);
         }
         if ((c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && mode != M_CLEAN) {          /* remember what was drawn 1-bit, for CLEAN */
             if (!cl_valid) { cl_x0 = x; cl_y0 = y; cl_x1 = x + w; cl_y1 = y + h; cl_valid = 1; }
