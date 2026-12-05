@@ -1274,19 +1274,23 @@ static void busy_add(int x, int y, int w, int h, long long t0, int anim)
 }
 
 /* how many pixels of the rectangle are inside a refresh that is still running */
-static long busy_overlap(int x0, int y0, int x1, int y1, long long now)
+static long busy_overlap_ex(int x0, int y0, int x1, int y1, long long now, int skip_anim)
 {
     long sum = 0;
     pthread_mutex_lock(&busy_mu);
     for (int i = 0; i < nbusy; i++) {
         const struct busy *b = &busyq[i];
-        if (b->done || now - b->t0 >= 3000) continue;
+        if (b->done || now - b->t0 >= 3000 || (skip_anim && b->anim)) continue;
         int ax = x0 > b->x0 ? x0 : b->x0, ay = y0 > b->y0 ? y0 : b->y0;
         int bx = x1 < b->x1 ? x1 : b->x1, by = y1 < b->y1 ? y1 : b->y1;
         if (bx > ax && by > ay) sum += (long)(bx - ax) * (by - ay);
     }
     pthread_mutex_unlock(&busy_mu);
     return sum;
+}
+static long busy_overlap(int x0, int y0, int x1, int y1, long long now)
+{
+    return busy_overlap_ex(x0, y0, x1, y1, now, 0);
 }
 static int busy_any(long long now)
 {
@@ -1799,8 +1803,9 @@ after_draw:;
         int pic_coll = coll;
         if (qpass_ms > 0 && !g_cleaning && ui_mode != 2 && w >= QP_TILE * 2 && h >= QP_TILE * 2) {
             if (!ib_done) { ib_nt = img_box(buf, w, h, &ib_x0, &ib_y0, &ib_x1, &ib_y1); ib_done = 1; }
-            /* check collision strictly on the picture rect so disjoint UI ripples (button press highlights, status bar) do not trigger QPASS */
-            pic_coll = ib_nt > 0 ? (busy_overlap(x + ib_x0, y + ib_y0, x + ib_x1, y + ib_y1, t0) > 0) : 0;
+            /* check collision strictly on the picture rect so disjoint UI ripples (button press highlights, status bar) do not trigger QPASS;
+               on monochrome/SKIP_CFA MTK panels ignore in-flight swipes (b->anim) because hwtcon_v2 serializes GL16 cleanly behind them */
+            pic_coll = ib_nt > 0 ? (busy_overlap_ex(x + ib_x0, y + ib_y0, x + ib_x1, y + ib_y1, t0, g_is_mtk && !is_color_cfa) > 0) : 0;
         }
         busy_add(x, y, w, h, t0, c.is_animated);
         if (color_du_skip) g_cfa = saved_cfa;

@@ -582,15 +582,19 @@ def main():
     with open(b.shm, 'r+b') as f:      # bookshelf-style cover grid in upper region only (disjoint from [1360, 1432))
         for y in range(224, 544):
             f.seek(y * W * 4 + 32 * 4); f.write(bytes([128, 128, 128, 255]) * 640)
-    m = b.mark(); b.send('P 0'); time.sleep(1.0)
-    # 2) Settled swipe must NOT remain in qp_valid: a lazy single GL16 cover arriving later skips QPASS
+    m = b.mark(); b.send('P 0'); time.sleep(0.05)
+    # 2) In-flight lazy GL16 cover right behind active MTK swipe + another after settle both skip QPASS
     with open(b.shm, 'r+b') as f:
         for y in range(224, 544):
             f.seek(y * W * 4 + 32 * 4); f.write(bytes([96, 96, 96, 255]) * 224)
     b.send('P 0'); time.sleep(1.0)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 280 * 4); f.write(bytes([104, 104, 104, 255]) * 224)
+    b.send('P 0'); time.sleep(1.0)
     r, txt = b.refreshes(m)
     check('stub: swipe refresh' in txt and 'epd: quality pass' not in txt,
-          f'MTK swipe + disjoint button + lazy GL16 cover skips redundant QPASS ({[(x["wfm"], x["full"]) for x in r]})')
+          f'MTK swipe + disjoint button + in-flight/lazy GL16 covers skip redundant QPASS ({[(x["wfm"], x["full"]) for x in r]})')
     # 3) One dirty (DU) cover + a disjoint clean GL16 cover elsewhere: QPASS covers only the dirty cover, not both
     b.send('ANIM 0 2 12 45', 'HOLD 0', 'SET 1.0 3 0 0 0 40'); time.sleep(0.3)
     with open(b.shm, 'r+b') as f:      # small DU picture at [32..256, 224..480)
