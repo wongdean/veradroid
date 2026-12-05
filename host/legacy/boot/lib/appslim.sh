@@ -40,10 +40,11 @@ appslim_vc_live() { adb_sh "dumpsys package $1" 2>/dev/null | tr -d '\r' | sed -
 
 # 清单里这个包、这个版本的行（第 3 列起）：appslim_rows <包> <版本号>
 appslim_rows() {
-    awk -v p="$1" -v vc="$2" '
+    awk -v p="$1" -v vc="$2" -v lm="$(lowmem_ram 2>/dev/null && echo 1 || echo 0)" '
         /^[ \t]*(#|$)/ { next }
         { sub(/[ \t]*#.*/, "") }
         $1 != p || NF < 3 { next }
+        $4 == "@lowmem" && lm != 1 { next }
         { r = $2; lo = 0; hi = 2147483647
           if (r != "*") {
               if (r !~ /^[0-9]*-?[0-9]*$/ || r == "-") next

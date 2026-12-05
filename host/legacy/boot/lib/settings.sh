@@ -37,13 +37,14 @@ settings_defaults() {
     KFB_HOLD=70            # 显示：小于屏幕 3% 的首个变化（按钮高亮）暂缓这么多毫秒，和随后的整页变化合成一次刷新（0 = 不暂缓）
     KFB_SMOOTH=2           # 显示：统一刷新模式（0 自定义 / 1 快速 / 2 均衡 / 3 高清 / 4 极速 A2），经 smooth_apply 映射为 legacy 的 KFB_MODE / KFB_HOLD / KFB_SETTLE / KFB_SCROLLWFM
     KFB_NEWWIN=0           # 显示：1 = 换了前台应用后，新应用的第一屏整屏闪刷一次（GC16）
+    KFB_FLIPINPUT=2000     # 显示：按页数全刷（KFB_FLASH）只数手指 / 翻页键之后这么多毫秒内来的整页变化（应用自己动的画面、广告不算）。0 = 都算
     KFB_ANIM_MODE=0        # 显示：翻页动画 0 关 1 跟随手势 2 左 3 右 4 上 5 下
     KFB_ANIM_DIR=2         # 动画方向：0 下 1 上 2 左 3 右（翻下一页通常用左）
     KFB_ANIM_STEPS=12      # 动画步数：越大越慢越细腻（MTK 驱动要求 <= 刷新区域宽/高）
     KFB_ANIM_MIN=45        # 变化面积超过百分之多少才动画（微信读书翻页约 60%，给别的 App 留余量）
     KFB_ROTATE=0           # 屏幕旋转 0 竖 / 90 / 180 倒过来 / 270（度，画面顺时针转；docs/rotation.md）。180 可即时切换，90/270 要重启 Android
     KFB_AUTO_ROTATE=1      # 重力自动翻转（0°↔180° / 90°↔270° 同轴即时切换，有加速度计的机型生效）
-    G_TL=none; G_TR=none; G_BL=kindle; G_BR=none   # 四角长按的动作。左下角默认“回到 Kindle”（2026-11-14 起：Android / 应用卡住时总有一个宿主手势能出去，
+    G_TL=none; G_TR=none; G_BL=kindle; G_BR=none   # 四角长按的动作。左下角默认“回到 Kindle”（2026-11-14 主人定：Android / 应用卡住时总有一个宿主手势能出去，
                            # 手势提示的“没有响应”会说这个）；其余默认不做（握机器时大拇指压在角上 2 秒容易误触发）。只有配了动作的角才吞掉长按（G_CORNERS）
     BOOST_MS=150           # 触摸加速：手指按下时把 CPU 最低频率提到最高，最后一根手指离开后这么多毫秒再放回。0 = 关
     BOOST_KHZ=0            # 触摸加速提到的频率（kHz）；0 = 当前允许的最高频率
@@ -213,7 +214,7 @@ settings_load() {
         . "$VD/models/$m.conf"
     fi
     # legacy 包：安装器只按内核代际写 legacy / imx41，具体机型（pw2 / kv / pw3 / oa1 / pw4 / kt4 / oa2 / ko3）在这里按硬件认，
-    # 再叠一层 models/<机型>.conf（每台机型的调优默认值）。settings.conf 仍然最后读、优先。
+    # 再叠一层 models/<机型>.conf（每台机型的调优默认值，依据见 docs/model-tuning.md）。settings.conf 仍然最后读、优先。
     # 两层：models/old-base.conf = 所有老机型共用的默认值（先验证、单独量），models/<机型>.conf = 这台机型在共用层之上的少量差异。
     MODEL_SUB=$(model_sub)
     if [ -n "$MODEL_SUB" ]; then
@@ -296,7 +297,7 @@ settings_publish() {
 # 桌面写了 ctl/settings.new（KEY=value 行）：只接受已知的键和简单的值，合并进 settings.conf，立即生效的推给显示桥
 settings_apply() {
     # 先把文件挪走再读：看门狗和命令监听会同时调到这里（桌面发 apply 的同时看门狗看到 settings.new），
-    # 以前两个一起读同一个文件，一个读完删掉，另一个满屏 "sed: settings.new: No such file"，那次设置可能没存上（用户诊断）
+    # 以前两个一起读同一个文件，一个读完删掉，另一个满屏 "sed: settings.new: No such file"，那次设置可能没存上（用户诊断反馈）
     if type _vd_uniq >/dev/null 2>&1; then _vd_uniq sa_u; else sa_u="$$.$(cut -d' ' -f1 /proc/uptime 2>/dev/null | tr -d .)"; fi
     sfile=$W/settings.apply.$sa_u
     mv -f $X/home/settings.new "$sfile" 2>/dev/null || mv -f $X/ctl/settings.new "$sfile" 2>/dev/null || return 0
@@ -371,9 +372,17 @@ settings_apply() {
             t "settings: SYSTEM_FONT rejected"
         fi
     fi
-    sa_dns_ch=0
+    sa_dns_ch=0; sa_flash_ch=0
     grep -q '^DNS_MODE=' "$sfile.upd" 2>/dev/null && sa_dns_ch=1
+    grep -q '^KFB_FLASH=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
     rm -f "$sfile" "$sfile.upd" "$sfile.conf"
+    if [ "$sa_flash_ch" = 1 ] && type appprof_fg >/dev/null 2>&1; then
+        sa_pkg=$(cat $W/appprof.pkg 2>/dev/null)
+        if [ -n "$sa_pkg" ]; then
+            rm -f $W/appprof.pkg
+            appprof_fg "$sa_pkg"
+        fi
+    fi
     pk_before=$PAGE_KEYS_MAP
     pks_before=$PAGE_KEYS_SWAP
     dns_before=$DNS_MODE
@@ -450,7 +459,7 @@ dns_apply() {
 epd_scroll_lines() {
     case "${KFB_SCROLLWFM:-0}" in 1|a2) _sw=1 ;; *) _sw=0 ;; esac
     echo "SCROLLDELAY ${KFB_SCROLLDELAY:-500}"; echo "SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}"; echo "SCROLLWFM $_sw"
-    echo "MONO ${KFB_MONO:-0}"; echo "MAXDEFER ${KFB_MAXDEFER:-1200}"; echo "FLIPINPUT ${KFB_FLIPINPUT:-1000}"
+    echo "MONO ${KFB_MONO:-0}"; echo "MAXDEFER ${KFB_MAXDEFER:-1200}"; echo "FLIPINPUT ${KFB_FLIPINPUT:-2000}"
 }
 epd_send_scroll() {
     [ -p $X/epd.fifo ] && alive $W/epd.pid || return 0
@@ -472,7 +481,7 @@ gestures_write() {
       _pp=${PASS_PX:-12}; [ "${FAST_DRAG:-1}" = 0 ] && _pp=0
       echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=${BOOST_KHZ:-0}"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=$_pp"; echo "FAST_DRAG=${FAST_DRAG:-1}"
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android
-      echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; } > "$gw_t" \
+      echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; echo "PT_MAP=${PAGE_KEYS_MAP:-volume}"; echo "PT_SWAP=${PAGE_KEYS_SWAP:-0}"; } > "$gw_t" \
         && mv -f "$gw_t" $W/gestures \
         || rm -f "$gw_t"
 }

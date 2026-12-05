@@ -143,11 +143,11 @@ rm -rf $W/wa.lock.* 2>/dev/null
 rm -f $W/netheal.pid $W/net.sig $W/net.last $W/net.fail $W/netheal.sig $W/netheal.again $W/resolv.new
 rm -rf $W/netheal.lock $W/unusable.since
 rm -f $W/fwd.id $W/fwd.ipt $W/fwd.port $W/epd.log $W/pid $W/unshare.pid $W/frozen $W/saver_frozen $W/saver_nofreeze $W/slirp.sock $W/slirp.log $W/resolv.conf $W/input.log $W/input.err
-rm -rf $W/bgfz.lock $W/memfg.bg $W/memfg.bg.tmp* $W/memfg.frozen $W/memfg.frozen.tmp* $W/memfg.stopped $W/wifi.idle $W/wifi.idleoff $W/exiting $W/exit.ack $W/sleep.cur $W/sleep.ev.* $W/lastinput $W/lasttouch $W/memfg.cur
+rm -rf $W/bgfz.lock $W/memfg.bg $W/memfg.bg.tmp* $W/memfg.frozen $W/memfg.frozen.tmp* $W/memfg.stopped $W/wifi.idle $W/exiting $W/exit.ack $W/sleep.cur $W/sleep.ev.* $W/lastinput $W/lasttouch $W/memfg.cur
 
 # legacy（3.0 内核，只有挂载命名空间）：容器进程不会随 init 一起消失，按“根目录和容器 init 相同”逐个杀；
 # 挂载在私有挂载命名空间里，随它一起消失；下面的卸载只是兜底
-if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || [ ! -e /proc/self/ns/pid ]; then
+if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || [ ! -e /proc/self/ns/pid ] || { type hostns >/dev/null 2>&1 && hostns; }; then
     i=0
     while [ $i -lt 20 ]; do
         cp=$(chroot_pids "$croot"); [ -n "$cp" ] || break
@@ -158,6 +158,7 @@ if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || [ ! -e /proc/self/ns/pid ]; then
     awk -v r="$R/" 'index($2, r) == 1 { print length($2), $2 }' /proc/mounts | sort -rn | while read -r _ m; do
         umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null
     done
+    type hostnet_fix_rules >/dev/null 2>&1 && hostnet_fix_rules 2>/dev/null || true
     rm -f $W/mode
 fi
 # Unmount any WeRead/app tmpfs xlog mounts before unmounting $R/$SYS so umount never hits EBUSY
@@ -181,7 +182,7 @@ freezer_cleanup
 kmsg "container mounts released"
 # 多看在前台时换过的显示密度会存进 Android 的设置文件：容器已经没了，趁系统盘还挂着把它抹掉（appprof.sh；下次开机前还会再抹一次）
 [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh" && appprof_density_scrub >> $LOG 2>&1
-[ -n "$STALE" ] && { loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; sync 2>/dev/null || true; storage_umount; exit 0; }
+[ -n "$STALE" ] && { rm -f $W/wifi.idleoff; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; sync 2>/dev/null || true; storage_umount; exit 0; }
 readahead_restore 2>/dev/null || true
 loopdio_restore 2>/dev/null || true
 dedup_stop 2>/dev/null || true
@@ -189,11 +190,16 @@ swapfile_off 2>/dev/null || true
 zram_restore
 wifi_ps_restore
 [ -z "$RS" ] && wifi_restore_iface
-rm -f $W/cmdline $W/power.fifo
+rm -f $W/wifi.idleoff $W/cmdline $W/power.fifo
 if [ -f $W/usb.switched ] && [ -z "$RS" ] && [ -z "$SHUT" ]; then
     sys_holders_kill
     sync 2>/dev/null || true
     storage_umount
+fi
+if [ -z "$RS" ] && [ -f "$W/fb0.rotate.orig" ]; then
+    _fbr=$(cat "$W/fb0.rotate.orig" 2>/dev/null)
+    [ -n "$_fbr" ] && [ -w /sys/class/graphics/fb0/rotate ] && echo "$_fbr" > /sys/class/graphics/fb0/rotate 2>/dev/null || true
+    rm -f "$W/fb0.rotate.orig"
 fi
 if [ -n "$RS" ]; then rm -f $W/restarting; elif [ -z "$SHUT" ]; then framework_start; fi
 rm -f $W/usb.switched

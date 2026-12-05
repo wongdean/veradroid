@@ -570,6 +570,62 @@ def main():
     b.close()
     del os.environ['STUB_CHECK_ROW']
 
+    print('== MTK hardware swipe / disjoint UI ripples / lazy single cover skip spurious QPASS')
+    b = Bridge(binary, ['--mode', '1'])
+    b.send('ANIM 1 2 12 45', 'QPASS 300'); time.sleep(0.4)
+    # 1) Disjoint bottom button ripple in busyq right before full-screen swipe with picture at [224, 544)
+    with open(b.shm, 'r+b') as f:
+        for y in range(1360, 1432):
+            f.seek(y * W * 4 + 800 * 4); f.write(bytes([0, 0, 0, 255]) * 128)
+    b.send('P 0'); time.sleep(0.05)
+    b.fill(0, 1300)
+    with open(b.shm, 'r+b') as f:      # bookshelf-style cover grid in upper region only (disjoint from [1360, 1432))
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([128, 128, 128, 255]) * 640)
+    m = b.mark(); b.send('P 0'); time.sleep(0.05)
+    # 2) In-flight lazy GL16 cover right behind active MTK swipe + another after settle both skip QPASS
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([96, 96, 96, 255]) * 224)
+    b.send('P 0'); time.sleep(1.0)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 280 * 4); f.write(bytes([104, 104, 104, 255]) * 224)
+    b.send('P 0'); time.sleep(1.0)
+    r, txt = b.refreshes(m)
+    check('stub: swipe refresh' in txt and 'epd: quality pass' not in txt,
+          f'MTK swipe + disjoint button + in-flight/lazy GL16 covers skip redundant QPASS ({[(x["wfm"], x["full"]) for x in r]})')
+    # 3) One dirty (DU) cover + a disjoint clean GL16 cover elsewhere: QPASS covers only the dirty cover, not both
+    b.send('ANIM 0 2 12 45', 'HOLD 0', 'SET 1.0 3 0 0 0 40'); time.sleep(0.3)
+    with open(b.shm, 'r+b') as f:      # small DU picture at [32..256, 224..480)
+        for y in range(224, 480):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([112, 112, 112, 255]) * 224)
+    m = b.mark(); b.send('P 0'); time.sleep(0.15)
+    b.send('SET 1.0 3 0 0 1 40')       # switch to GL16, send disjoint clean cover at [800..1024, 800..1056)
+    with open(b.shm, 'r+b') as f:
+        for y in range(800, 1056):
+            f.seek(y * W * 4 + 800 * 4); f.write(bytes([96, 96, 96, 255]) * 224)
+    b.send('P 0'); time.sleep(1.0)
+    r, txt = b.refreshes(m)
+    qp = [x for x in r if x['wfm'] == WFM_REAGL and x['full'] == 1]
+    check('epd: quality pass' in txt and len(qp) == 1 and qp[0]['w'] < 400 and qp[0]['h'] < 400,
+          f'disjoint clean GL16 cover does not bloat dirty DU QPASS box ({[(x["w"], x["h"], x["wfm"], x["full"]) for x in r]})')
+    # 4) Genuine 2-step progressive update on the same cover still triggers localized QPASS
+    time.sleep(2.1)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([144, 144, 144, 255]) * 224)
+    b.send('P 0'); time.sleep(0.25)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 420):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([80, 80, 80, 255]) * 224)
+    m = b.mark(); b.send('P 0'); time.sleep(1.0)
+    r, txt = b.refreshes(m)
+    qp = [x for x in r if x['wfm'] == WFM_REAGL and x['full'] == 1]
+    check('epd: quality pass' in txt and len(qp) == 1 and qp[0]['w'] < 400,
+          f'2-step progressive cover load triggers localized QPASS only ({[(x["w"], x["h"], x["wfm"], x["full"]) for x in r]})')
+    b.close()
+
     print('FAILED: %d' % fails if fails else 'all passed')
     sys.exit(1 if fails else 0)
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # 容器：unshare 出 mount / UTS / IPC / net / PID 命名空间，在新命名空间里把 $R 变成根（pivot_root）并执行 /init。
-# net 命名空间里默认只有 lo（网络由 slirp4netns 另行接入，尚未实现）。
+# 实测见 docs/survey-analysis-pw6.md 第 9.2 节。net 命名空间里默认只有 lo（网络由 slirp4netns 另行接入，尚未实现）。
 
 # 触摸屏（fts_ts）、翻页键（kindle-input-pt）的事件节点；名字认不出来就按多点触摸的 ABS 位图找
 input_find() {   # $1 = 设备名（正则）
@@ -96,7 +96,7 @@ vdshim_prepare() {
         t "ashmem: libvdshim.so installed" || { rm -f "$vs_dst.new"; t "ashmem: libvdshim.so not installed, image copy kept"; }
     return 0
 }
-# 系统合成：hwcomposer.kindle.so 随宿主程序发（bin/），开机前装进系统的 /system/lib/hw；
+# 系统合成（docs/smoothness.md）：hwcomposer.kindle.so 随宿主程序发（bin/），开机前装进系统的 /system/lib/hw；
 # 用不用由 $X/hwc.off 决定（模块自己在 SurfaceFlinger 打开它时看这个文件），所以装着也不影响 KFB_HWC=0 的机器。
 hwc_prepare() {
     if [ -f "$VD/bin/hwcomposer.kindle.so" ] && [ -d "$R/system/lib/hw" ]; then
@@ -136,6 +136,18 @@ rot_args() {   # 给 veradroid-epd / veradroid-input 的额外参数（0 度时�
 # 显示桥接：系统往共享缓冲 $X/fb 画、往 $X/epd.fifo 报“第几页”，桥接程序比较差异后局部刷新墨水屏
 display_start() {
     [ -x "$VD/bin/veradroid-epd" ] || { t "display: veradroid-epd missing"; return 0; }
+    if [ -r /sys/class/graphics/fb0/rotate ]; then
+        _fbr=$(cat /sys/class/graphics/fb0/rotate 2>/dev/null)
+        [ -n "$_fbr" ] && [ ! -f "$W/fb0.rotate.orig" ] && printf '%s\n' "$_fbr" > "$W/fb0.rotate.orig"
+        if [ "$_fbr" = "2" ]; then
+            echo 0 > /sys/class/graphics/fb0/rotate 2>/dev/null || true
+            t "display: reset fb0/rotate 2 -> 0"
+            if [ "${KFB_AUTO_ROTATE:-1}" = "1" ] && [ "$(rot_deg)" = "0" ]; then
+                KFB_ROTATE=180
+                t "display: left-handed launch (fb0/rotate=2), initial KFB_ROTATE=180"
+            fi
+        fi
+    fi
     epd_pd=-1; case "$KFB_PWRDOWN" in ""|*[!0-9]*) ;; *) epd_pd=$KFB_PWRDOWN ;; esac   # 面板掉电延时，没设 / off = 不碰
     : > $W/epd.log   # 追加方式打开：watchdog 的 log_cap 截短它时，显示桥接着写在新的末尾（不会留下空洞）
     $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-120} --hold ${KFB_HOLD:-70} --pace ${KFB_PACE:-0} --clean ${KFB_CLEAN:-0} --scroll-delay ${KFB_SCROLLDELAY:-500} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 ${KFB_SCROLLWFM:-0} --scroll-du ${KFB_SCROLLDU:-0} --img-gray ${KFB_IMG:-0} --gcn ${KFB_GCN:-0} --mono ${KFB_MONO:-0} --max-defer ${KFB_MAXDEFER:-1200} --flip-input ${KFB_FLIPINPUT:-1000} --reagl-min ${KFB_REAGL_MIN:-35} --anim-mode ${KFB_ANIM_MODE:-1} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --swipe ${KFB_SWIPE:-1} --pwrdown $epd_pd --rt ${EPD_RT:-0} $(rot_args) >>$W/epd.log 2>&1 &
@@ -257,11 +269,18 @@ sysfont_host() {   # Android 里的路径 -> 宿主上的文件。只认三个�
         *) return 1 ;;
     esac
 }
-sysfont_ok() {     # 能读、至少 16 KB、文件头是 TrueType / OpenType / 字体集
+sysfont_ok() {     # 能读、至少 16 KB、文件头是 TrueType / OpenType / 字体集，且不含可变字体表（fvar / CFF2）
     [ -f "$1" ] && [ -r "$1" ] || return 1
     [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -ge 16384 ] || return 1
-    case "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in 00010000|4f54544f|74727565|74746366) return 0 ;; esac
-    return 1
+    sf_hdr=$(head -c 4096 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    case "$sf_hdr" in
+        00010000*|4f54544f*|74727565*|74746366*) ;;
+        *) return 1 ;;
+    esac
+    case "$sf_hdr" in
+        *66766172*|*43464632*) return 1 ;;
+    esac
+    return 0
 }
 sysfont_prepare() {   # 宿主侧，container_start 里、启动容器之前
     rm -rf $W/sysfont
@@ -275,14 +294,23 @@ sysfont_prepare() {   # 宿主侧，container_start 里、启动容器之前
         printf '%s\n' "$SYSTEM_FONT" > $SYS/sysfont.bad; rm -f $SYS/sysfont.try
         t "sysfont: Android did not finish booting twice with $SYSTEM_FONT, using stock fonts"; return 0
     fi
-    sysfont_ok "$sf_src" || { t "sysfont: $sf_src missing, unreadable or not a font: stock fonts"; return 0; }
+    sysfont_ok "$sf_src" || { t "sysfont: $sf_src missing, unreadable, variable/CFF2 or not a font: stock fonts"; return 0; }
     sf_xml=$R/system/etc/fonts.xml
     [ -f "$sf_xml" ] || { t "sysfont: no $sf_xml"; return 0; }
+    sf_ext=ttf
+    case "$sf_src" in
+        *.otf|*.OTF) sf_ext=otf ;;
+        *.ttc|*.TTC) sf_ext=ttc ;;
+    esac
+    sf_magic=$(head -c 4 "$sf_src" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    sf_idx=; [ "$sf_magic" = 74746366 ] && { sf_idx=' index="0"'; sf_ext=ttc; }
+    sf_name="system.$sf_ext"
+    SYSFONT_REF="../../dev/vdfont/$sf_name"
     mkdir -p $W/sysfont || return 0
-    awk -v ref="$SYSFONT_REF" '
-        function fam(attr) { return "    <family" attr ">\n        <font weight=\"400\" style=\"normal\">" ref "</font>\n    </family>" }
+    awk -v ref="$SYSFONT_REF" -v idx="$sf_idx" '
+        function fam(attr) { return "    <family" attr ">\n        <font weight=\"400\" style=\"normal\"" idx ">" ref "</font>\n    </family>" }
         st == 0 && /<family[^>]*name="sans-serif"[ >\/]/ && !/<\/family>/ {
-            st = 1; print "    <family name=\"sans-serif\">"; print "        <font weight=\"400\" style=\"normal\">" ref "</font>"; print "    </family>"
+            st = 1; print "    <family name=\"sans-serif\">"; print "        <font weight=\"400\" style=\"normal\"" idx ">" ref "</font>"; print "        <font weight=\"400\" style=\"normal\">Roboto-Regular.ttf</font>"; print "    </family>"
             print "    <family>"; next
         }
         st == 1 { print; if (/<\/family>/) { st = 2; print fam(" lang=\"zh-Hans\""); print fam(" lang=\"zh-Hant\""); print fam(" lang=\"ja\"") } next }
@@ -293,6 +321,7 @@ sysfont_prepare() {   # 宿主侧，container_start 里、启动容器之前
     fi
     chmod 644 $W/sysfont/fonts.xml
     printf '%s\n' "$sf_src" > $W/sysfont/src
+    printf '%s\n' "$sf_name" > $W/sysfont/name
     printf '%s\n' "$SYSTEM_FONT" > $W/sysfont/android
     printf '%s\n%s\n' $((sf_try + 1)) "$SYSTEM_FONT" > $SYS/sysfont.try
     t "sysfont: $SYSTEM_FONT -> all apps (try $((sf_try + 1)))"
@@ -300,13 +329,32 @@ sysfont_prepare() {   # 宿主侧，container_start 里、启动容器之前
 sysfont_mount() {     # 容器里（run_in_ns），/dev 的 tmpfs 建好之后、换根之前
     [ -s $W/sysfont/fonts.xml ] && [ -s $W/sysfont/src ] || return 0
     sf_src=$(cat $W/sysfont/src)
-    mkdir -p $R/dev/vdfont && touch $R/dev/vdfont/system.ttf || return 0
-    if mount --bind "$sf_src" $R/dev/vdfont/system.ttf; then
-        mount -o remount,ro,bind $R/dev/vdfont/system.ttf 2>/dev/null
-        if [ "$(wc -c < $R/dev/vdfont/system.ttf)" = "$(wc -c < "$sf_src")" ]; then   # 真的绑上了（不是那个空占位文件）
-            mount --bind $W/sysfont/fonts.xml $R/system/etc/fonts.xml && return 0
+    sf_name=$(cat $W/sysfont/name 2>/dev/null); [ -n "$sf_name" ] || sf_name=system.ttf
+    sf_dst="$R/dev/vdfont/$sf_name"
+    mkdir -p $R/dev/vdfont && chmod 755 $R/dev/vdfont || return 0
+    chmod a+r "$sf_src" 2>/dev/null || true
+    sf_wr=0
+    case "$(ls -l "$sf_src" 2>/dev/null)" in ???????r*) sf_wr=1 ;; esac
+    sf_mounted=0
+    if [ "$sf_wr" = 1 ] && touch "$sf_dst" && mount --bind "$sf_src" "$sf_dst"; then
+        mount -o remount,ro,bind "$sf_dst" 2>/dev/null
+        if [ "$(wc -c < "$sf_dst")" = "$(wc -c < "$sf_src")" ]; then   # 真的绑上了（不是那个空占位文件）
+            sf_mounted=1
+        else
+            umount "$sf_dst" 2>/dev/null
         fi
-        umount $R/dev/vdfont/system.ttf 2>/dev/null
+    fi
+    if [ "$sf_mounted" = 0 ]; then
+        rm -f "$sf_dst" 2>/dev/null
+        if cp "$sf_src" "$sf_dst" 2>/dev/null && chmod 644 "$sf_dst" 2>/dev/null && [ "$(wc -c < "$sf_dst")" = "$(wc -c < "$sf_src")" ]; then
+            sf_mounted=1
+        else
+            rm -f "$sf_dst" 2>/dev/null
+        fi
+    fi
+    if [ "$sf_mounted" = 1 ]; then
+        mount --bind $W/sysfont/fonts.xml $R/system/etc/fonts.xml && return 0
+        umount "$sf_dst" 2>/dev/null; rm -f "$sf_dst" 2>/dev/null
     fi
     echo "veradroid: system font $sf_src not mounted, stock fonts" >&2
     return 0
@@ -329,7 +377,7 @@ sysbin_wrap_mount() {   # 容器里（run_in_ns），/dev 的 tmpfs 建好之后
     #   dex2oat：应用自己（DexClassLoader / 插件框架）编 /data 下的代码时只做 verify-at-runtime，不用 speed；
     #   cmd：应用自己跑的 "cmd package compile ..."（自己给自己强制重编）不执行。
     # 真的程序复制到 /dev/vdbin（不能 bind：Android init 把根设成 shared，后面绑在 /system/bin/dex2oat 上的包装会传播到
-    # 同一个 peer 的 bind 上，包装 exec 自己死循环；测试机实测）。SYSBIN_WRAP=off 关掉。
+    # 同一个 peer 的 bind 上，包装 exec 自己死循环；PW6 实测）。SYSBIN_WRAP=off 关掉。
     [ "${SYSBIN_WRAP:-on}" = off ] && return 0
     for sw_n in dex2oat cmd; do
         [ -f $VD/boot/$sw_n-wrap.sh ] && [ -x $R/system/bin/$sw_n ] || continue
@@ -348,7 +396,7 @@ sysbin_wrap_mount() {   # 容器里（run_in_ns），/dev 的 tmpfs 建好之后
 # （/mnt/base-us/system/veradroid/rootfs/system/lib/libart.so；它们的根挂载跟文件所在的挂载不在一条链上，内核 d_path 走不到根就给全局路径。
 # init、logd 和 ashell 看是 /system/...）。加固壳（爱加密 ijiami：晋江 7.1.9 等）从 maps 里找 libart.so 再按这个路径打开它，
 # 容器里没有这个路径 -> 隐藏的 dex 没加载上，ART 报 "Null DexFile::mCookie"，接着在 DexFile.defineClassNative 里
-# GetArrayLength(null) 中止（用户诊断：PW6 固件 5.17.1，内核没有 PID 命名空间，每次启动 3 秒内 SIGABRT；测试机上用 test-hostns 复现，
+# GetArrayLength(null) 中止（用户诊断：PW6 固件 5.17.1，内核没有 PID 命名空间，每次启动 3 秒内 SIGABRT；PW6 用 test-hostns 复现，
 # 建了下面的链接能进主界面，去掉又崩）。
 # 办法：在 Android 自己的 /mnt（init 挂的 tmpfs；zygote 和各应用的挂载命名空间里是同一个 tmpfs，后建的文件也看得见）里建 $R 这个路径，
 # 指回根。用相对链接（../../../..）：容器里解析到 /，宿主上解析到 $R 自己，宿主那边跟着链接走的工具不会走到 Kindle 的根上。
@@ -375,7 +423,7 @@ hostns_selflink() {
 # CLOCK_REALTIME_ALARM / CLOCK_BOOTTIME_ALARM，要 CAP_WAKE_ALARM；7.1 的 zygote 不给 system_server 这个权限（8.0 才加），
 # timerfd_create 返回 EPERM，AlarmManager 退回“Falling back to a handler”：所有闹钟改用一个按 uptime 计时的 Handler 消息，
 # 非唤醒和唤醒闹钟共用一条消息、后排的把前面的顶掉，休眠的时间也不算。结果：TIME_TICK 晚几分钟到几小时才到
-# （测试机：TIME_TICK 过期 22 分钟还没发，下一条唤醒闹钟在 10 小时后），状态栏和应用里的时钟停着（1.00 用户反馈“时间还是不对”），
+# （PW6 实测：TIME_TICK 过期 22 分钟还没发，下一条唤醒闹钟在 10 小时后），状态栏和应用里的时钟停着（1.00 用户反馈“时间还是不对”），
 # 应用的定时任务也一样。镜像修好之前（android/small-patches.py），开机前把这个库的副本改两处再绑上去：
 #   1. 时钟表 {REALTIME_ALARM, REALTIME, BOOTTIME_ALARM, BOOTTIME, MONOTONIC, REALTIME} 里的两个 *_ALARM 换成不要权限的
 #      REALTIME / BOOTTIME（休眠时不叫醒 Kindle：休眠归 Kindle 的 powerd；醒来后照样马上到期）；
@@ -415,7 +463,7 @@ alarmfix_mount() {     # 容器里（run_in_ns），/dev 的 tmpfs 建好之后�
 # 的 netlink 和周期 timerfd（CLOCK_BOOTTIME_ALARM）用 EPOLLWAKEUP 挂在 epoll 上。Android 冻结（屏保、返回 Kindle）后下一条
 # 电池 uevent / 定时器到期就把内核唤醒源（[timerfd] / NETLINK / eventpoll）激活，只有 healthd 下一次 epoll_wait 才放开，
 # 冻着就一直挂着：powerd 每次进休眠都在 1 ms 内被打回（"System out of suspend"、"Repeated_unknown_wakeup"），整夜不休眠
-# （用户诊断：uptime 和墙上时间一样走，电流 41-56 mA）。测试机实测冻结 1 秒后 [timerfd] 唤醒源就一直 active 到解冻。
+# （用户诊断：uptime 和墙上时间一样走，电流 41-56 mA）。PW6 实测冻结 1 秒后 [timerfd] 唤醒源就一直 active 到解冻。
 # 修法：bin/vdnocap（tools/vdnocap）绑到 /sbin/healthd 上，去掉 CAP_BLOCK_SUSPEND / CAP_WAKE_ALARM 再 exec 原来的 healthd
 # （原文件绑到 /dev/vdlib/healthd.real）：内核对没有 CAP_BLOCK_SUSPEND 的进程悄悄去掉 EPOLLWAKEUP，ALARM 定时器建不起来，
 # healthd 只靠 uevent 更新电量。不能对整个容器去掉：zygote 给 system_server capset CAP_BLOCK_SUSPEND，失败就中止。
@@ -622,7 +670,7 @@ container_start() {
     [ -d "$X" ] && type settings_publish >/dev/null 2>&1 && settings_publish
     hosts_prepare         # 容器 /etc/hosts：屏蔽 RDelivery/RConfig 热更新域名
     fstrim_defuse
-    appdata_owner_fix      # VeraHome 的数据目录属主要和 packages.list 一致，否则 installd 不让它有数据目录
+    appdata_owner_fix      # VeraHome 的数据目录属主需和 packages.list 一致，否则 installd 不让它有数据目录
     type saver_tree_fix >/dev/null 2>&1 && saver_tree_fix     # 屏保文件夹 / 转换缓存的主人（桌面 uid 变了、被 root 动过），saver.sh
     docs_snapshot         # 开机完成后 after_boot 拿它核对 Kindle 书库（docs_verify）
     type media_snapshot >/dev/null 2>&1 && media_snapshot   # 同样记下 VeraDroid-Media 各目录的文件个数（media_verify）
@@ -761,7 +809,7 @@ run_in_ns() {
     mkdir -p $R/dev/vdshm && chmod 1777 $R/dev/vdshm
     [ -n "$TOUCH" ] && { touch $R/dev/input/event0; mount --bind "$TOUCH" $R/dev/input/event0; }
     [ -n "$KEYS" ]  && { touch $R/dev/input/event1; mount --bind "$KEYS" $R/dev/input/event1; }
-    [ -n "$PTKEYS" ] && { touch $R/dev/input/event2; mount --bind "$PTKEYS" $R/dev/input/event2; }   # Kindle 的翻页键 kindle-input-pt
+    [ -n "$PTKEYS" ] && [ -z "$KEYS" ] && { touch $R/dev/input/event2; mount --bind "$PTKEYS" $R/dev/input/event2; }   # 仅在 veradroid-input 未启用时回退直绑翻页键
     [ -n "$KFB_BTKEYS" ] && [ -c "$KFB_BTKEYS" ] && { touch $R/dev/input/event3; mount --bind "$KFB_BTKEYS" $R/dev/input/event3; }   # 蓝牙翻页器桥 veradroid-btkeys（bt.sh）
     mount --bind $X $R/dev/kfb
     # 墨水屏：系统里的显示后端直接写 Kindle 的帧缓冲、发刷新
@@ -805,7 +853,7 @@ run_in_ns() {
     done
     # BatteryStatsService 的 KernelWakelockReader 每隔几分钟读 /proc/wakelocks 或 /d/wakeup_sources（/d -> /sys/kernel/debug）；
     # 文件不存在会触发 KernelWakelockReader Slog.wtf，0 字节空文件又会触发 BatteryStatsImpl "All kernel wakelocks had time of zero / were set stale"
-    # Slog.wtf（用户诊断 实证：dropbox 积压百余份 wtf）。先 rw 挂载 tmpfs 写入表头+1 条静态占位记录再 remount ro（busybox mount 不支持 ro->remount,rw），双路彻底静音且保持宿主 debugfs 隔离。
+    # Slog.wtf（用户诊断实证：dropbox 积压百余份 wtf）。先 rw 挂载 tmpfs 写入表头+1 条静态占位记录再 remount ro（busybox mount 不支持 ro->remount,rw），双路彻底静音且保持宿主 debugfs 隔离。
     if [ -d $R/sys/kernel/debug ]; then
         if mount -t tmpfs -o rw,size=4k tmpfs $R/sys/kernel/debug; then
             if [ ! -e /proc/wakelocks ]; then
@@ -815,7 +863,7 @@ run_in_ns() {
             mount -t tmpfs -o remount,ro,size=4k tmpfs $R/sys/kernel/debug 2>/dev/null || mount -o remount,ro $R/sys/kernel/debug 2>/dev/null || true
         fi
     fi
-    # 测延迟用：/dev/shm/vd-tracefs 存在时，把 tracefs 给系统看（atrace / Trace 标记要在 zygote 起来之前就能打开）。
+    # 测延迟用（docs/follow-finger.md）：/dev/shm/vd-tracefs 存在时，把 tracefs 给系统看（atrace / Trace 标记要在 zygote 起来之前就能打开）。
     # 只读空目录换成可写的小 tmpfs + tracefs；宿主的跟踪设置是共用的，测完删掉这个文件、重启安卓即恢复
     if [ -e /dev/shm/vd-tracefs ] && [ -d $R/sys/kernel/debug ]; then
         mount -t tmpfs -o size=4k tmpfs $R/sys/kernel/debug && mkdir -p $R/sys/kernel/debug/tracing && mount -t tracefs nodev $R/sys/kernel/debug/tracing

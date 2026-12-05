@@ -42,7 +42,7 @@ appprof_publish() {
     printf '%s\n' \
         'KFB_SCROLLSTYLE|滚动方式|跟手快刷=1,停下再刷=2' \
         'KFB_SCROLLDELAY|滚动后补刷|0.5 秒后=500,1 秒后=1000,1.5 秒后=1500,不用触摸滚动=0' \
-        'KFB_FLIPINPUT|按页全刷只算手动翻页|是=1000,否（画面自己变也算）=0' \
+        'KFB_FLIPINPUT|按页全刷只算手动翻页|是=2000,否（画面自己变也算）=0' \
         'KFB_GCN|界面残影定时全刷|关=0,每 20 次刷新=20,每 30 次刷新=30,每 50 次刷新=50' \
         'KFB_NEWWIN|打开时整屏刷新|关=0,开=1' \
         'KFB_MONO|快刷黑白分明|关=0,开=128' \
@@ -93,9 +93,9 @@ appprof_fg() {
     appprof_ack "$ap_pkg"
     ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
     ap_new=$(appprof_lines "$ap_spec" | grep -v '^KEEPALIVE=\|^BGSTOP=\|^OEC_\|^SLIM=')
-    # 用户在全局里明确选了“不全刷”（settings.conf 里 KFB_FLASH=0）：内置推荐不能替他打开按页数全刷（0.96 用户反馈“更新后会黑屏全刷”）。
+    # 用户在全局里明确设过按页数全刷（settings.conf 里有 KFB_FLASH=...）：内置推荐不能盖掉用户的全局设置。
     # 用户自己给这个应用存的设置（u / ub）照旧生效。
-    if [ -n "$ap_new" ] && grep -qx 'KFB_FLASH=0' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
+    if [ -n "$ap_new" ] && grep -q '^KFB_FLASH=' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
         ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_FLASH=')
     fi
     ap_old=$(cat $SYS/settings.app 2>/dev/null)
@@ -144,7 +144,7 @@ appprof_send() {
       if type epd_send_smooth >/dev/null 2>&1; then
           echo "PACE ${KFB_PACE:-0}"; echo "CLEAN ${KFB_CLEAN:-0}"; echo "REAGL ${KFB_REAGL_MIN:-35}"
           echo "SETTLE2 ${KFB_SETTLE2:-40}"; echo "SCROLLDU ${KFB_SCROLLDU:-0}"; echo "IMG ${KFB_IMG:-0}"
-          echo "SCROLLDELAY ${KFB_SCROLLDELAY:-500}"; echo "SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}"; echo "SCROLLWFM ${KFB_SCROLLWFM:-0}"; echo "GCN ${KFB_GCN:-0}"; echo "MONO ${KFB_MONO:-0}"; echo "MAXDEFER ${KFB_MAXDEFER:-1200}"; echo "FLIPINPUT ${KFB_FLIPINPUT:-1000}"; echo "TURNHOLD ${KFB_TURNHOLD:-0}"
+          echo "SCROLLDELAY ${KFB_SCROLLDELAY:-500}"; echo "SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}"; echo "SCROLLWFM ${KFB_SCROLLWFM:-0}"; echo "GCN ${KFB_GCN:-0}"; echo "MONO ${KFB_MONO:-0}"; echo "MAXDEFER ${KFB_MAXDEFER:-1200}"; echo "FLIPINPUT ${KFB_FLIPINPUT:-2000}"; echo "TURNHOLD ${KFB_TURNHOLD:-0}"
       elif type epd_scroll_lines >/dev/null 2>&1; then
           epd_scroll_lines
       fi; })
@@ -314,7 +314,7 @@ appprof_oec() {
 # 内置表里的 DENSITY（多看）交给镜像按进程换，还是照旧由宿主换全局密度。ro.vd.oec=2 起的镜像才交给镜像：
 # ro.vd.oec=1（1.00 的 pw6-a8ffca4）只换了 Resources / Display，进程的默认密度（ActivityThread.mCurDefaultDisplayDpi ->
 # DisplayMetrics.DENSITY_DEVICE、Bitmap 的默认密度）还是 300。多看把正文画进按默认密度建的 Bitmap、再贴到 376 的画布上：
-# 整页放大 376 / 300 = 1.25 倍，下面几行压到页脚、出了屏幕（测试机实测；1.00 用户反馈“多看排版有问题”）。
+# 整页放大 376 / 300 = 1.25 倍，下面几行压到页脚、出了屏幕（PW6 实测；1.00 用户反馈“多看排版有问题”）。
 # 这种镜像上带 DENSITY 的内置规则仍由宿主换全局密度（和 0.99 一样：density.apps 有它、appoec 里不带 DENSITY），其它 OEC_* 照旧。
 # 用户自己在“应用优化”里选的 OEC_DPI 照旧给镜像（宿主的全局切换只认内置表）。
 appprof_oec_density() {

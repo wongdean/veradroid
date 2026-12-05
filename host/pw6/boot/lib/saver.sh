@@ -61,7 +61,10 @@ saver_cached() {   # 桌面转好的灰度 PNG：有、不是链接、.src 和�
     *) return 1 ;;
     esac
     [ -f "$sc_" ] && [ ! -L "$sc_" ] && [ -s "$sc_" ] && [ -f "$sc_.src" ] || return 1
-    [ "$(cat "$sc_.src" 2>/dev/null)" = "$(stat -c '%s %Y' "$1" 2>/dev/null)" ] || return 1
+    sc_src=$(cat "$sc_.src" 2>/dev/null)
+    sc_st=$(stat -c '%s %Y' "$1" 2>/dev/null)
+    [ -n "$sc_st" ] || return 1
+    case "$sc_src" in "$sc_st"|"${sc_st} c") ;; *) return 1 ;; esac
     scache=$sc_
 }
 saver_complete() { # 没传完 / 截断的 JPEG、PNG（fbink 照样画出半张，剩下黑的灰的）：最后 4 KB 里要有 FF D9 / IEND（桌面 SaverFormat.complete 同一规则）

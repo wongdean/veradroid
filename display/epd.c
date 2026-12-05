@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * veradroid-epd: e-ink display bridge for VeraDroid.
  *
@@ -84,7 +83,8 @@
  *     STATS                   log the refresh counters
  *     QUIT
  * NEVER send EPDC_FLAG_SCRLL_START/MID/END (0x60/0x20/0x40) to hwtcon_v2: on a real PW6 one START + MID + END sequence
- * left the driver's dispatch thread stuck for good (every later update timed out after 5 s, only a reboot cleared it). Nothing in this file sets flags other than SKIP_CFA / dithering / swipe.
+ * left the driver's dispatch thread stuck for good (every later update timed out after 5 s, only a reboot cleared it;
+ * docs/official-source-review.md 1.1). Nothing in this file sets flags other than SKIP_CFA / dithering / swipe.
  * While <ctl>/sleep exists, updates are dropped (the Kindle screensaver is on screen).
  *
  * <shm> is a file of 2 pages of RGBX8888 (created here if it does not exist).
@@ -95,7 +95,7 @@
  *                        [--vw <visible width>] [--pwrdown <ms>] [--skip-cfa 0|1] [--pace 0|1] [--clean <ms>]
  *                        [--lightf 0..3] [--darken 0|1]
  *
- * Waveforms (checked against Amazon's GPL kernel sources):
+ * Waveforms (checked against Amazon's GPL kernel sources, docs/official-source-review.md):
  *   MediaTek hwtcon (PW5/KT5/KT6/Scribe/PW6/Colorsoft, drivers/misc/mediatek/hwtcon_v2):
  *     DU(1) fast 2-level; GC16(2) with PARTIAL is turned by the driver into GC16_PARTIAL(10); GL16(3);
  *     REAGL = GLR16(4): the driver's own page-turn choice is GLR16 + UPDATE_MODE_FULL (hwtcon_extra_feature.c), and
@@ -233,7 +233,7 @@ static long long flash_t0 = 0;           /* when the flip that reached the count
    ripple, a key after a key) waited 120 ms more. Now, when the frames of the batch name their rows (P n y0 y1, from
    hwcomposer.kindle) and those rows are less than a fifth of the screen, the first merge window is settle_first ms; when
    another frame comes inside it, or the change is large (a scroll, an animation, a page), the full settle_ms is used.
-   Measured on a test PW6 (mode 3, KFB_SETTLE 120): a small change 200 ms after a refresh, frame -> panel done 432 -> 350 ms. */
+   Measured on PW6 (mode 3, KFB_SETTLE 120): a small change 200 ms after a refresh, frame -> panel done 432 -> 350 ms. */
 static int settle_first = 40;
 /* Burst fast mode (SCROLLDU <ms>, --scroll-du; 0 = off, the default): while large frames keep coming (a scroll or drag:
    a large frame within flip_gap_ms of the previous one) they go out with DU (1-bit, ~134 ms on a PW6) instead of
@@ -243,7 +243,7 @@ static int settle_first = 40;
 static int burst_du_ms = 0;
 static int burst_dirty = 0;
 static int g_burst = 0;              /* set while the frame being drawn is a continuation of a burst */
-/* Touch scroll mode (SCROLL from veradroid-input, SCROLLDELAY, SCROLLSTYLE).
+/* Touch scroll mode (SCROLL from veradroid-input, SCROLLDELAY, SCROLLSTYLE; the Onyx Boox way, docs/boox-host.md).
    Guessing a scroll from frame timing (SCROLLDU) only switches to DU after the second large frame and cannot tell a
    scroll from a page turn. veradroid-input knows: a single finger that moved past the touch slop is dragging, so it
    sends SCROLL 1 then, and SCROLL 0 when the finger goes up. While the finger drags - and while the fling that follows
@@ -253,10 +253,10 @@ static int g_burst = 0;              /* set while the frame being drawn is a con
    during which the app drew nothing (a tap that wobbled, a reader that turns its page on the lift) leaves scroll mode
    at the lift, so the page that follows keeps its normal waveform. Style 2 (per app, opt-in): nothing is drawn during
    the drag, the newest picture goes out once after it. */
-static int scroll_delay_ms = 500;    /* 0 = SCROLL hints are ignored; 500 measured on a test PW6 */
+static int scroll_delay_ms = 500;    /* 0 = SCROLL hints are ignored; 500 measured on PW6 (docs/boox-host.md) */
 static int scroll_style = 1;
 static void set_rt(int prio, const char *who);
-static int scroll_a2 = 0;    /* SCROLLWFM 1 / --scroll-a2 1: touch-scroll frames go out as A2 instead of DU */
+static int scroll_a2 = 0;    /* SCROLLWFM 1 / --scroll-a2 1: touch-scroll frames go out as A2 instead of DU (docs/follow-finger.md) */
 static int scroll_on = 0, scroll_frames = 0, scroll_dirty = 0, g_scroll = 0, scroll_raw_y8 = 0;
 static long long scroll_t_on = 0, scroll_t_off = 0, scroll_last = 0;
 static unsigned long n_scroll_frames = 0, n_scroll_clean = 0, n_scroll_held = 0;
@@ -278,7 +278,7 @@ static long long newwin_until = 0;        /* NEWWIN: the first large frame befor
 static int launch_just_ended = 0;         /* first frame after LAUNCH ends (when KFB_NEWWIN=0): do not trigger M_FULL via flip_count/GCN */
 static int mono_level = 0;           /* MONO: DU refreshes thresholded at this gray level (0 = off) */
 static int max_defer_ms = 1200;      /* MAXDEFER */
-static int flip_input_ms = 1000, flip_count_on = 1;   /* FLIPINPUT / FLIPCOUNT */
+static int flip_input_ms = 2000, flip_count_on = 1;   /* FLIPINPUT / FLIPCOUNT */
 static long long fast_until = 0, freeze_until = 0;         /* FAST / FREEZE */
 static int hint_mode = -1, hr_valid = 0, hr_x0, hr_y0, hr_x1, hr_y1;   /* H: mode (-1 = none) and rectangle for the next frame */
 static long long hint_t = 0;
@@ -444,7 +444,7 @@ static int hold_pct = 3;
    (晋江 7.1.9: ~6 frames 80 ms apart) start the turn with a strip along the left or right edge (the new page, or its shadow,
    coming in: 136x1696 at x 1120), then the full page, then sometimes the shadow leaving and the header / page number.
    The first frame after a quiet moment used to go out at once (a tap must answer quickly), so every turn was a DU strip,
-   a REAGL page and one or two small refreshes: 2-8 refreshes, ~1 s (a test PW6, KFB_MODE 3). Now a first frame whose change is
+   a REAGL page and one or two small refreshes: 2-8 refreshes, ~1 s (PW6, KFB_MODE 3). Now a first frame whose change is
    such an edge strip (nearly the full height and at most 2/5 of the width, touching the left or right edge - or the same
    turned for top / bottom) is held; every frame that follows replaces it, and the newest picture is drawn once no frame
    came for anim_quiet_ms (at most anim_max_ms after the first). Drawers and menus that slide in from an edge are merged
@@ -484,7 +484,7 @@ static int page_like(int x0, int y0, int x1, int y1, int rows)
 {
     long long t = now_ms();
     if ((hint_until && t < hint_until) || t < noflip_until) return 0;
-    return y0 <= H * 15 / 100 && y1 >= H * 85 / 100 && (long)(x1 - x0) * 4 >= (long)W * 3 && rows * 2 >= H;
+    return y0 <= H * 22 / 100 && y1 >= H * 78 / 100 && (long)(x1 - x0) * 4 >= (long)W * 3 && rows * 5 >= H * 2;
 }
 static int pace = 0;          /* PACE: follow the panel (see the header) */
 static int clean_ms = 0;      /* CLEAN: 16-gray clean-up after fast refreshes, 0 = off */
@@ -496,7 +496,7 @@ static inline int clean_delay_ms(void) { return clean_ms > 0 ? clean_ms : (ui_mo
 /* REAGL <pct> / --reagl-min: in the balanced mode a frame whose changed area is at least this share of the screen is drawn
    with REAGL (16 grays, cleans ghosts, 205 ms on a PW6) instead of DU (2 levels, 134 ms, leaves the old picture shining
    through when it replaces text: the "ghost under the pulled-down panel"). 85 = the old rule (only near-full-screen changes);
-   35 since fix/epd-flash: a page turn (35 % = page_pct) gets one 16-gray REAGL instead of 1-bit DU strips (a test PW6, 多看 at a large
+   35 since fix/epd-flash: a page turn (35 % = page_pct) gets one 16-gray REAGL instead of 1-bit DU strips (PW6, 多看 at a large
    font: DU strips 412 ms tap -> panel done, REAGL 426 ms). */
 static int reagl_min = 35;
 /* HINT <ms> <pct>: for the next <ms>, frames that change at least <pct> % of the screen use REAGL (one shot, from VeraHome when
@@ -650,7 +650,7 @@ static void on_sig(int s) { (void)s; quit = 1; }
    hardware dithering adds nothing there: the filtered areas are flat white, their diffs vanish and they stop counting
    towards the "large change" that picks REAGL / the KFB_FLASH page count. */
 static const int lightf_t[4] = { 256, 235, 220, 200 };
-/* Text edges (2026-11-20, community "画质 + 跟随 still a little jagged"; fb captures of a test page on a test device, docs/text-sharpness.md):
+/* Text edges (2026-11-20, community "画质 + 跟随 still a little jagged"; fb captures of a test page on PW6, docs/text-sharpness.md):
    the anti-aliased edge of a glyph is a ramp of grays, and the panel keeps 16 of them. Two things in this curve cut that
    ramp off:
    - the light filter was a hard cut on every pixel: the light half of every glyph's edge (source >= threshold) became
@@ -1274,19 +1274,23 @@ static void busy_add(int x, int y, int w, int h, long long t0, int anim)
 }
 
 /* how many pixels of the rectangle are inside a refresh that is still running */
-static long busy_overlap(int x0, int y0, int x1, int y1, long long now)
+static long busy_overlap_ex(int x0, int y0, int x1, int y1, long long now, int skip_anim)
 {
     long sum = 0;
     pthread_mutex_lock(&busy_mu);
     for (int i = 0; i < nbusy; i++) {
         const struct busy *b = &busyq[i];
-        if (b->done || now - b->t0 >= 3000) continue;
+        if (b->done || now - b->t0 >= 3000 || (skip_anim && b->anim)) continue;
         int ax = x0 > b->x0 ? x0 : b->x0, ay = y0 > b->y0 ? y0 : b->y0;
         int bx = x1 < b->x1 ? x1 : b->x1, by = y1 < b->y1 ? y1 : b->y1;
         if (bx > ax && by > ay) sum += (long)(bx - ax) * (by - ay);
     }
     pthread_mutex_unlock(&busy_mu);
     return sum;
+}
+static long busy_overlap(int x0, int y0, int x1, int y1, long long now)
+{
+    return busy_overlap_ex(x0, y0, x1, y1, now, 0);
 }
 static int busy_any(long long now)
 {
@@ -1649,6 +1653,7 @@ static int img_box(const uint8_t *buf, int w, int h, int *bx0, int *by0, int *bx
     return n;
 }
 /* remember a refresh of the panel rectangle (x, y, w, h) from buf for the quality pass; full = it was a full-quality update */
+static int qp_due(void) { return qpass_ms > 0 && qp_valid && (qp_lowq || qp_n >= 2); }
 static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, int lowq, long long t,
                     int ib_done, int ib_nt, int a0, int b0, int a1, int b1)
 {
@@ -1667,18 +1672,24 @@ static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, in
     a0 += x; a1 += x; b0 += y; b1 += y;
     if (g_tlog)
         fprintf(stderr, "[%lld] epd: picture %dx%d+%d+%d (%d tiles)%s\n", t, a1 - a0, b1 - b0, a0, b0, nt, lowq ? " low quality" : "");
-    if (!qp_valid) { qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_valid = 1; qp_n = 1; qp_lowq = lowq; }
-    else {
-        if (a0 < qp_x1 && a1 > qp_x0 && b0 < qp_y1 && b1 > qp_y0) qp_n++;   /* overlaps a picture refreshed before: a picture loading in steps */
+    if (!qp_valid) { qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_valid = 1; qp_n = 1; qp_lowq = lowq; qp_last = t; return; }
+    int ov = a0 < qp_x1 && a1 > qp_x0 && b0 < qp_y1 && b1 > qp_y0;
+    if (!ov && !qp_due()) {
+        /* previous clean single-pass picture never needed QPASS; replace rather than spanning disjoint updates */
+        qp_x0 = a0; qp_y0 = b0; qp_x1 = a1; qp_y1 = b1; qp_n = 1; qp_lowq = lowq; qp_last = t;
+        return;
+    }
+    if (ov) qp_n++;   /* overlaps a picture refreshed before: a picture loading in steps */
+    /* only widen qp_box for an overlapping wave or another lowq region; a clean disjoint picture elsewhere must not expand it */
+    if (ov || lowq) {
         if (a0 < qp_x0) qp_x0 = a0;
         if (b0 < qp_y0) qp_y0 = b0;
         if (a1 > qp_x1) qp_x1 = a1;
         if (b1 > qp_y1) qp_y1 = b1;
         qp_lowq |= lowq;
+        qp_last = t;
     }
-    qp_last = t;
 }
-static int qp_due(void) { return qpass_ms > 0 && qp_valid && (qp_lowq || qp_n >= 2); }
 static long long qp_at(void) { long long d = qp_last + qpass_ms; return d > qp_done + QP_GAP_MS ? d : qp_done + QP_GAP_MS; }
 
 /* returns: 0=refreshed, 1=skipped (panel untouched), <0=error */
@@ -1787,15 +1798,27 @@ after_draw:;
         /* sent while an earlier refresh of the same pixels is still running on the panel: the driver merges the two
            (collision) and the partial waveforms leave pixels between the two pictures */
         int coll = !g_cleaning && qpass_ms > 0 && busy_overlap(x, y, x + w, y + h, t0) > 0;
+        int is_color_cfa = g_color && !saved_cfa;
+        int mtk_gray_swipe = c.is_animated && g_is_mtk && !is_color_cfa && !mono;
+        int pic_coll = coll;
+        if (qpass_ms > 0 && !g_cleaning && ui_mode != 2 && w >= QP_TILE * 2 && h >= QP_TILE * 2) {
+            if (!ib_done) { ib_nt = img_box(buf, w, h, &ib_x0, &ib_y0, &ib_x1, &ib_y1); ib_done = 1; }
+            /* check collision strictly on the picture rect so disjoint UI ripples (button press highlights, status bar) do not trigger QPASS;
+               on monochrome/SKIP_CFA MTK panels ignore in-flight swipes (b->anim) because hwtcon_v2 serializes GL16 cleanly behind them */
+            pic_coll = ib_nt > 0 ? (busy_overlap_ex(x + ib_x0, y + ib_y0, x + ib_x1, y + ib_y1, t0, g_is_mtk && !is_color_cfa) > 0) : 0;
+        }
         busy_add(x, y, w, h, t0, c.is_animated);
         if (color_du_skip) g_cfa = saved_cfa;
-        {   /* quality pass bookkeeping: REAGL / GLRC16 (sent FULL) and the GC16 / GCC16 FULL flash are full quality; GL16 FULL is full quality
-               only where it stands in for REAGL (4-bit i.MX). 1-bit, swipes and collisions count as low quality. */
+        {   /* quality pass bookkeeping: REAGL / GLRC16 / GC16 / GCC16 FULL, GL16 FULL (i.MX REAGL stand-in), and unobstructed
+               monochrome/SKIP_CFA MTK hardware swipes (GLR16 + P2SW, overriding DU/AUTO unless mono-thresholded) are full quality.
+               1-bit, non-MTK/color swipes, and picture-region collisions count as low quality. */
             int fullq = (c.is_flashing && (c.wfm_mode == WFM_GC16 || c.wfm_mode == WFM_GCC16 ||
                                            c.wfm_mode == WFM_REAGL || c.wfm_mode == WFM_GL16)) ||
                         (c.wfm_mode == WFM_GLRC16 && !coll);
-            int lowq = c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2 || c.is_animated || coll;   /* AUTO picks a 16-gray waveform for gray content itself */
-            qp_note(buf, x, y, w, h, fullq && !c.is_animated, lowq, t0, ib_done, ib_nt, ib_x0, ib_y0, ib_x1, ib_y1);
+            int full_qp = (fullq && !c.is_animated) || (mtk_gray_swipe && !pic_coll);
+            int onebit = (c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && (!mtk_gray_swipe || mono != NULL);
+            int lowq = onebit || (c.is_animated && !mtk_gray_swipe) || pic_coll;   /* AUTO picks a 16-gray waveform for gray content itself */
+            qp_note(buf, x, y, w, h, full_qp, lowq, t0, ib_done, ib_nt, ib_x0, ib_y0, ib_x1, ib_y1);
         }
         if ((c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && mode != M_CLEAN) {          /* remember what was drawn 1-bit, for CLEAN */
             if (!cl_valid) { cl_x0 = x; cl_y0 = y; cl_x1 = x + w; cl_y1 = y + h; cl_valid = 1; }
@@ -3373,7 +3396,7 @@ static int cmd_paint(const char *shm, const char *fifo, int page, int variant)
 
 /* --rt <prio>: SCHED_FIFO at this priority (1..20), SCHED_RESET_ON_FORK so the programs we start do not inherit it.
    On two cores the app drawing a scroll keeps both busy and this program waited 4-12 ms per frame in the run queue
-  . Failure (no CAP_SYS_NICE, RT budget 0) is only logged. 0 = back to normal scheduling. */
+   (docs/follow-finger.md). Failure (no CAP_SYS_NICE, RT budget 0) is only logged. 0 = back to normal scheduling. */
 static void set_rt(int prio, const char *who)
 {
     static int cur = 0;           /* 0 = normal scheduling; a later call with 0 goes back to it */

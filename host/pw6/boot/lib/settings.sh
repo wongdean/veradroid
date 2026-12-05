@@ -50,7 +50,7 @@ settings_defaults() {
     KFB_GCN=0              # 显示：非翻页的刷新（菜单、列表、对话框，超过屏幕 3%）累计这么多次后，画面静止时整屏闪刷一次清残影。0 = 不按这个数
     KFB_NEWWIN=0           # 显示：1 = 换了前台应用后，新应用的第一屏整屏闪刷一次（GC16）
     KFB_MONO=0             # 显示：DU 快刷时按这个灰度阈值（1-254，常用 128）直接切成黑白、不抖动；0 = 关
-    KFB_FLIPINPUT=1000     # 显示：按页数全刷（KFB_FLASH）只数手指 / 翻页键之后这么多毫秒内来的整页变化（应用自己动的画面、广告不算）。0 = 都算
+    KFB_FLIPINPUT=2000     # 显示：按页数全刷（KFB_FLASH）只数手指 / 翻页键之后这么多毫秒内来的整页变化（应用自己动的画面、广告不算）。0 = 都算
     KFB_MAXDEFER=1200      # 显示：一帧最多被压住（等后续帧、等面板）这么多毫秒就必须刷出去；0 = 不限
     KFB_TURNHOLD=0         # 显示（按应用设）：翻页动画合并。整页变化的第一帧先不刷，等应用的动画帧停下这么多毫秒只刷最后一帧（文石“动画时间过滤”）；
                            # 没有动画的翻页也要多等这么久，所以只给自己有翻页动画的应用设。0 = 关
@@ -74,7 +74,7 @@ settings_defaults() {
     KFB_ONEPAGE=0          # framework 项目：1 = 系统合成（KFB_HWC=1）时共享缓冲只用一页（省一页 RGBX，PW6 约 8.6 MB）。要 project/framework 的镜像
                            # 512 MB 机型默认 1（settings_load 里按内存设）；1 GB 机型上对话框淡入淡出多刷约一倍，默认 0
     KFB_RGB565=0           # framework 项目：1 = 不透明的应用窗口用 RGB565 缓冲（每块缓冲省一半）。要 project/framework 的镜像
-                           # 512 MB 机型默认 1（settings_load 里按内存设）；1 GB 机型上多花一点 CPU（测试机实测），默认 0
+                           # 512 MB 机型默认 1（settings_load 里按内存设）；1 GB 机型上多花一点 CPU（PW6 实测），默认 0
     KFB_Y8=1               # 非彩屏 Y8 (1B/px) 灰度直通：HWC 直接 NEON 写入 /dev/kfb/fb.y8，显示桥零转换 NEON 比对，省 75% 共享显存与带宽；Colorsoft 自动禁用，0 = 回退原路径
     HAS_WARMTH=1           # 默认支持暖光；单冷光机型由 models/<id>.conf 置 0
     KFB_FASTIO=1           # fsync 策略（libvdshim.so 探测 /dev/kfb/fastio）：1 = 折中（默认）：只对缓存/临时/日志/dex 输出等可丢文件跳过 fsync，数据库（sqlite/leveldb）、系统与包状态、设置、书和进度文件仍真 fsync；2 = 全部 no-op（旧行为，最快，强制重启/断电可能丢最近约 60 秒数据或损坏数据库）；0 = 全部透传真实 fsync
@@ -87,7 +87,7 @@ settings_defaults() {
                            # 模拟器上滑动大多不结束，屏幕停在旧画面（看起来像死机）。不管设成几，显示桥发现滑动卡住都会自己关掉并整屏刷新一次
     KFB_ROTATE=0           # 屏幕旋转 0 竖 / 90 / 180 倒过来 / 270（度，画面顺时针转；docs/rotation.md）。180 可即时切换，90/270 要重启 Android
     KFB_AUTO_ROTATE=1      # 重力自动翻转（0°↔180° / 90°↔270° 同轴即时切换，有加速度计的机型生效）
-    G_TL=none; G_TR=none; G_BL=kindle; G_BR=none   # 四角长按的动作。左下角默认“回到 Kindle”（2026-11-14 起：Android / 应用卡住时总有一个宿主手势能出去，
+    G_TL=none; G_TR=none; G_BL=kindle; G_BR=none   # 四角长按的动作。左下角默认“回到 Kindle”（2026-11-14 主人定：Android / 应用卡住时总有一个宿主手势能出去，
                            # 手势提示的“没有响应”会说这个）；其余默认不做（握机器时大拇指压在角上 2 秒容易误触发）。只有配了动作的角才吞掉长按（G_CORNERS）
     KFB_GESTURES=1         # 全局手势总开关（底边上滑返回总是有效）
     KFB_EDGE_BACK=1        # 底边上滑返回：阅读类 App 自己也用底部上滑（微信读书：上滑显示工具栏），冲突时设 0
@@ -103,7 +103,7 @@ settings_defaults() {
     UPDATE_BACKUP=full     # 更新前备份（安装器读，backup.sh）：full 设置、阅读进度和书 | light 只备份设置和阅读进度 | off 不备份。
                            # 只能经管理请求 updatebackup 改（不在下面 settings_apply 的键里：别的应用不能悄悄把备份关掉）
     UPDATE_CHANNEL=stable  # 更新通道：stable 正式版（默认）| beta 测试版（只能经管理请求 updatechannel 改）
-    G_EDGE_THIRDS=1        # 底边分三段：1 = 从左 / 中 / 右三分之一往上划分别做 G_EB_L / G_EB_M / G_EB_R，
+    G_EDGE_THIRDS=1        # 底边分三段（文石的底部手势）：1 = 从左 / 中 / 右三分之一往上划分别做 G_EB_L / G_EB_M / G_EB_R，
                            # 上划后停住不动约 G_EB_HOLD_MS 毫秒做 G_EB_HOLD；0 = 整条底边都是返回（原来的做法）。要 G_EDGE_BACK=1 且手势总开关开着
     G_EB_L=appopt          # 左段上划：当前应用的显示设置（应用优化；在桌面上 = 下拉面板）。动作名同四角长按（action.sh），none = 这段不做手势
     G_EB_M=home            # 中段上划：回到桌面
@@ -192,7 +192,7 @@ settings_load() {
     # 512 MB 机型（实际内存 < 700 MB，和 lowmem_ram 一样，不看 LOWMEM 开关）：一页共享缓冲 + RGB565 窗口缓冲默认开（省 ~8 + ~8 MB）。
     # 只是默认值：机型文件和 settings.conf 照样能改（docs/framework-project.md §9.9）。
     if lowmem_ram; then KFB_ONEPAGE=1; KFB_RGB565=1; fi
-    lowmem_ram || ZRAM_MB=768      # 1 GB：512 MB 的 zram 被冻结的 Kindle 界面占满（测试机实测 100%），lmkd 就只能杀应用
+    lowmem_ram || ZRAM_MB=768      # 1 GB：512 MB 的 zram 被冻结的 Kindle 界面占满（真机实测 100%），lmkd 就只能杀应用
     # Optional per-model overlay (models/<id>.conf). User settings.conf still wins.
     m=$(cat "$SYS/model" 2>/dev/null)
     if [ -n "$m" ] && [ -f "$VD/models/$m.conf" ]; then
@@ -278,7 +278,7 @@ smooth_apply() {
     esac
 }
 epd_send_smooth() { epd_send PACE ${KFB_PACE:-0}; epd_send CLEAN ${KFB_CLEAN:-0}; epd_send REAGL ${KFB_REAGL_MIN:-35}; epd_send SETTLE2 ${KFB_SETTLE2:-40}; epd_send SCROLLDU ${KFB_SCROLLDU:-0}; epd_send IMG ${KFB_IMG:-0}
-    epd_send SCROLLDELAY ${KFB_SCROLLDELAY:-500}; epd_send SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}; epd_send GCN ${KFB_GCN:-0}; epd_send MONO ${KFB_MONO:-0}; epd_send MAXDEFER ${KFB_MAXDEFER:-1200}; epd_send FLIPINPUT ${KFB_FLIPINPUT:-1000}; epd_send TURNHOLD ${KFB_TURNHOLD:-0}; epd_send SCROLLWFM ${KFB_SCROLLWFM:-0}; }
+    epd_send SCROLLDELAY ${KFB_SCROLLDELAY:-500}; epd_send SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}; epd_send GCN ${KFB_GCN:-0}; epd_send MONO ${KFB_MONO:-0}; epd_send MAXDEFER ${KFB_MAXDEFER:-1200}; epd_send FLIPINPUT ${KFB_FLIPINPUT:-2000}; epd_send TURNHOLD ${KFB_TURNHOLD:-0}; epd_send SCROLLWFM ${KFB_SCROLLWFM:-0}; }
 
 # 把当前设置写给桌面看（/dev/kfb/settings）
 settings_publish() {
@@ -295,7 +295,7 @@ settings_publish() {
 # 桌面写了 ctl/settings.new（KEY=value 行）：只接受已知的键和简单的值，合并进 settings.conf，立即生效的推给显示桥
 settings_apply() {
     # 先把文件挪走再读：看门狗和命令监听会同时调到这里（桌面发 apply 的同时看门狗看到 settings.new），
-    # 以前两个一起读同一个文件，一个读完删掉，另一个满屏 "sed: settings.new: No such file"，那次设置可能没存上（用户诊断）
+    # 以前两个一起读同一个文件，一个读完删掉，另一个满屏 "sed: settings.new: No such file"，那次设置可能没存上（用户诊断反馈）
     if type _vd_uniq >/dev/null 2>&1; then _vd_uniq sa_u; else sa_u="$$.$(cut -d' ' -f1 /proc/uptime 2>/dev/null | tr -d .)"; fi
     sfile=$W/settings.apply.$sa_u
     mv -f $X/home/settings.new "$sfile" 2>/dev/null || mv -f $X/ctl/settings.new "$sfile" 2>/dev/null || return 0
@@ -365,9 +365,17 @@ settings_apply() {
             t "settings: SYSTEM_FONT rejected"
         fi
     fi
-    sa_dns_ch=0
+    sa_dns_ch=0; sa_flash_ch=0
     grep -q '^DNS_MODE=' "$sfile.upd" 2>/dev/null && sa_dns_ch=1
+    grep -q '^KFB_FLASH=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
     rm -f "$sfile" "$sfile.upd" "$sfile.conf"
+    if [ "$sa_flash_ch" = 1 ] && type appprof_fg >/dev/null 2>&1; then
+        sa_pkg=$(cat $W/appprof.pkg 2>/dev/null)
+        if [ -n "$sa_pkg" ]; then
+            rm -f $W/appprof.pkg
+            appprof_fg "$sa_pkg"
+        fi
+    fi
     dns_before=$DNS_MODE
     settings_load
     # 新网页内核：打开开关时还没下载就在后台下（container.sh webview_dl，进度 ctl/webview.status）；生效要重启 Android
@@ -384,7 +392,7 @@ settings_apply() {
     epd_send COLOR ${KFB_COLOR:-1}
     epd_send HOLD ${KFB_HOLD:-70}
     epd_send_smooth
-    # 面板掉电延时：数字 = 毫秒；off = 还给驱动原来的值；没设 = 不碰
+    # 面板掉电延时（docs/official-source-review.md 1.1）：数字 = 毫秒；off = 还给驱动原来的值；没设 = 不碰
     case "$KFB_PWRDOWN" in off) epd_send PWRDOWN -1 ;; ''|*[!0-9]*) ;; *) epd_send PWRDOWN $KFB_PWRDOWN ;; esac
     # 仅 DNS_MODE 改动时才进容器跑 ndc（避免每次改显示/手势都阻塞命令循环 1–3 秒）
     if [ "$sa_dns_ch" = 1 ] || [ "$DNS_MODE" != "$dns_before" ]; then dns_apply; fi
@@ -452,7 +460,7 @@ gestures_write() {
       echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=${BOOST_KHZ:-0}"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
       cs=; for c in TL:tl TR:tr BL:bl BR:br; do eval "a=\${G_${c%%:*}:-none}"; [ "$a" = none ] || cs="$cs${cs:+,}${c#*:}"; done
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android
-      echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; } > "$gw_t" \
+      echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; echo "PT_MAP=${PAGE_KEYS_MAP:-volume}"; echo "PT_SWAP=${PAGE_KEYS_SWAP:-0}"; } > "$gw_t" \
         && mv -f "$gw_t" $W/gestures \
         || rm -f "$gw_t"
 }

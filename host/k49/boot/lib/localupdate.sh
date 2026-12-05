@@ -263,10 +263,12 @@ else
 fi
 after=$(cur_version)
 if [ $rc = 0 ] && [ "$after" = "$bestver" ] && [ ! -f "$INCOMPLETE" ]; then
-    rm -f "$SRC" "$SRC.sha256"
+    rm -f "$SRC" "$SRC.sha256" 2>/dev/null
+    [ -e "$SRC" ] && mv -f "$SRC" "$SRC.done" 2>/dev/null || true
     rm -rf "$STAGE"
     result result=ok "file=$best" "from=$CUR" "to=$bestver"
     if [ -n "$START" ]; then ( cd / && setsid sh "$VD/boot/veradroid.sh" home ) </dev/null >/dev/null 2>&1 & fi
     exit 0
 fi
+[ -n "${SRC:-}" ] && [ -e "$SRC" ] && mv -f "$SRC" "$SRC.failed" 2>/dev/null || true
 fail "安装器返回 $rc，现在的版本是 $after（详见 veradroid/logs/localupdate.log / install-detail.log）"

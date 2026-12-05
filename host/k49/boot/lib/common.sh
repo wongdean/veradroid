@@ -217,9 +217,19 @@ wifi_set() { # 0|1
     else vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable "$1"; fi
 }
 wifi_restore_iface() {
-    [ "$(wifi_dis wifi)" = 1 ] || return 0
-    wn=$(wifi_dis wan)
-    echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+    wd=$(wifi_dis wifi)
+    if [ -n "$wd" ]; then
+        wn=$(wifi_dis wan)
+        echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+    fi
+    if [ -f "$W/wifi.idleoff" ]; then
+        vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1 >/dev/null 2>&1 || true
+        rm -f "$W/wifi.idleoff"
+    fi
+    if [ "$(wifi_state)" = 1 ]; then
+        we=$(vd_timeout 5 lipc-get-prop com.lab126.wifid enable 2>/dev/null)
+        [ "$we" = 1 ] || vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+    fi
 }
 alive() { [ -f "$1" ] || return 1; _ap=$(cat "$1" 2>/dev/null); [ -n "$_ap" ] && kill -0 "$_ap" 2>/dev/null; }
 # 当前（子）shell 的唯一临时后缀（写入变量 $1）：BusyBox ash / POSIX sh 的子 shell 共享父 $$，

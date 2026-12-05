@@ -83,7 +83,7 @@ wa_trusted() { [ -n "${CMD_TOK:-}" ] && printf '\n%s %s\n' "$CMD_TOK" "$*" > $X/
 # "fifo": VeraHome's way to send the verbs the FIFO now refuses from other apps (cmd.sh gate): the whole line is the data line of the request.
 wa_fifo() { # 一整行命令
     [ -n "$1" ] || return 1
-    case "${1%% *}" in reclaim|appset|compile|dns|localupdate|storage) wa_trusted "$1" ;; *) t "wa fifo: '${1%% *}' is not a gated verb"; return 1 ;; esac
+    case "${1%% *}" in reclaim|appset|compile|dns|localupdate|storage|directboot) wa_trusted "$1" ;; *) t "wa fifo: '${1%% *}' is not a gated verb"; return 1 ;; esac
 }
 
 # 原子写 $X/ctl/apkinst.status（不依赖外部 progress.sh/vp_kvw，PID 临时文件防并发覆盖）
@@ -115,7 +115,9 @@ wa_install() { # 编号 "路径 sha256"
     esac
     iname=${ip##*/}
     t "wa_install: start id=$1 name=${iname:-?} ip=${ip:-?}"
+    _wi_pid=$$; [ -r /proc/self/stat ] && read -r _wi_pid _ < /proc/self/stat 2>/dev/null || true
     wi_fail() {
+        [ "$(cat "$W/installing" 2>/dev/null)" = "$_wi_pid" ] && rm -f "$W/installing" 2>/dev/null
         case "$iname" in ''|.|..|*/*) t "wa install: refused ($iname): $1"; return 0 ;; esac
         _wip=$$; [ -r /proc/self/stat ] && read -r _wip _ < /proc/self/stat 2>/dev/null || true
         printf '%s\n' "$1" > "$X/ctl/inst.$iname.tmp.$_wip" && chmod 644 "$X/ctl/inst.$iname.tmp.$_wip" && mv -f "$X/ctl/inst.$iname.tmp.$_wip" "$X/ctl/inst.$iname"
@@ -128,7 +130,8 @@ wa_install() { # 编号 "路径 sha256"
     esac
     case "$ip" in *[!A-Za-z0-9._/-]*|*..*) wi_fail "安装包文件名含不支持的字符，请重命名为英文或数字后重试"; return 0 ;; esac
     case "$iname" in ''|.*) wi_fail "安装包文件名无效，无法安装"; return 0 ;; esac
-    # 文件名合法后立即原子写入 apkinst.status，确保前端第一时间收到宿主 ack（不等大 APK 拷贝/哈希）
+    # 文件名合法后立即标记 $W/installing 并原子写入 apkinst.status，防止大 APK 拷贝/哈希期间被屏保或空闲冻结，并确保前端第一时间收到宿主 ack
+    [ -n "${W:-}" ] && { alive "$W/installing" 2>/dev/null || echo "$_wi_pid" > "$W/installing" 2>/dev/null; }
     wa_apkinst_status installing "$iname" "start=$(date +%s)"
     case "$ish" in *[!0-9a-f]*|'') wi_fail "安装包没有校验值，不装"; return 0 ;; esac
     [ ${#ish} -eq 64 ] || { wi_fail "安装包校验值不对，不装"; return 0; }

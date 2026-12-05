@@ -131,6 +131,10 @@ static const char *LOGF = "/dev/null", *ACT = "", *FLAGF = NULL, *INJECT = NULL,
 static int G_EDGE_BACK = 1, G_EDGE_PANEL = 1, G_TWO_TAP = 1, G_TWO_LONG = 1, G_TWO_BACK = 1, G_TWO_SLIDE = 1;
 static int G_TAP = 1, G_TAP_KEY = KEY_VOLUMEDOWN;   /* bezel double tap (gesture_tap) -> this key, see the header */
 static int tapfd = -1;
+static const char *PTDEV = NULL;
+static int ptfd = -1, PT_MAP_CLI = 0, PT_SWAP_CLI = 0, PT_MAP = 0, PT_SWAP = 0;   /* --ptkeys / --ptmap (0=volume,1=page,2=dpad) / --ptswap */
+static long long pt_last_ms[256];
+static int ptmap_parse(const char *s) { return !s ? 0 : !strcmp(s, "page") ? 1 : !strcmp(s, "dpad") ? 2 : 0; }
 static const char *ACCELDEV = NULL;
 static int ACCEL_LEGACY = 0, accelfd = -1, G_AUTO_ROTATE = 0;
 static int accel_pending_rot = -1;
@@ -193,6 +197,7 @@ static void gconf_load(void)
     gconf_sig = sig;
     G_EDGE_BACK = G_EDGE_PANEL = G_TWO_TAP = G_TWO_LONG = G_TWO_BACK = G_TWO_SLIDE = 1; G_BACK_EXCLUDE[0] = 0; G_EDGE_SENS = 1;
     G_TAP = 1; G_TAP_KEY = KEY_VOLUMEDOWN; snprintf(G_CORNERS, sizeof(G_CORNERS), "all");
+    PT_MAP = PT_MAP_CLI; PT_SWAP = PT_SWAP_CLI;
     G_AUTO_ROTATE = (ACCELDEV && ACCELDEV[0]) ? 1 : 0;
     BOOST_MS = 150; BOOST_KHZ = 0; SCROLL_PX = 20; PASS_PX = 12; RT_GCONF = -1; HELD_REPLAY = 0; TAP_PX = 28;
     G_EDGE_THIRDS = 0; G_EB_HOLD_MS = 500;
@@ -211,6 +216,8 @@ static void gconf_load(void)
             else if (!strcmp(line, "G_TWO_BACK")) G_TWO_BACK = b;
             else if (!strcmp(line, "G_TWO_SLIDE")) G_TWO_SLIDE = b;
             else if (!strcmp(line, "G_TAP")) G_TAP = b;
+            else if (!strcmp(line, "PT_MAP")) PT_MAP = ptmap_parse(v);
+            else if (!strcmp(line, "PT_SWAP")) PT_SWAP = b;
             else if (!strcmp(line, "AUTO_ROTATE")) G_AUTO_ROTATE = b;
             else if (!strcmp(line, "G_EDGE_THIRDS")) G_EDGE_THIRDS = b;
             else if (!strcmp(line, "G_EB_HOLD_MS")) { G_EB_HOLD_MS = atoi(v); if (G_EB_HOLD_MS < 200 || G_EB_HOLD_MS > 3000) G_EB_HOLD_MS = 500; }
@@ -1011,6 +1018,14 @@ static int pending_moved(void)
     return abs(s->x - s->sx) > thr || abs(s->y - s->sy) > thr;
 }
 
+static int edge_hold_for(enum mode m, int dy)
+{
+    if (m != EDGE_T) return EDGE_HOLD_MS;
+    int top_hold = EDGE_HOLD_MS < 250 ? 250 : EDGE_HOLD_MS;
+    if (dy > 12) return top_hold > 500 ? top_hold : 500;
+    return top_hold;
+}
+
 static void handle_frame(struct input_event *fr, int n)
 {
     touch_ts_bump();
@@ -1183,10 +1198,14 @@ static void handle_frame(struct input_event *fr, int n)
             corner_fired = 1;               /* fire as soon as the swipe is long enough; the held press never reaches Android */
             nheld = 0;
             if (md == EDGE_B) eb_swipe(0);  /* thirds with a hold action: armed (EDGE_ARM) until lift / hold */
-            else action("panel", NULL);
+            else { action("panel", NULL); md = SWALLOW; }
         } else if (!corner_fired) {
             for (int i = 0; i < n && nheld < MAXEV; i++) held[nheld++] = fr[i];
-            if (now_ms() - t_down >= EDGE_HOLD_MS || nheld >= MAXEV - 8) {
+            if (md == EDGE_T && ((abs(dx) > 12 && abs(dx) > abs(dy)) || dy < -12)) {
+                /* horizontal or upward drag in top toolbar: bail out immediately to Android */
+                flush_held();
+                md = PASS;
+            } else if (now_ms() - t_down >= edge_hold_for(md, dy) || nheld >= MAXEV - 8) {
                 flush_held();              /* not a gesture (yet): Android gets the press, the rest of the touch is forwarded */
                 edge_kind = md;
                 md = EDGE_FWD;
@@ -1436,7 +1455,7 @@ static int setup_uinput_keys(void)
     if (kfd < 0) return -1;
     ioctl(kfd, UI_SET_EVBIT, EV_KEY);
     ioctl(kfd, UI_SET_EVBIT, EV_SYN);
-    static const int keys[] = { KEY_BACK, KEY_HOME, KEY_MENU, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER, KEY_PAGEUP, KEY_PAGEDOWN };
+    static const int keys[] = { KEY_BACK, KEY_HOME, KEY_MENU, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER, KEY_PAGEUP, KEY_PAGEDOWN, KEY_LEFT, KEY_RIGHT };
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) ioctl(kfd, UI_SET_KEYBIT, keys[i]);
     struct uinput_user_dev dev;
     memset(&dev, 0, sizeof(dev));
@@ -1531,7 +1550,8 @@ static void accel_on_target(int target)
     if (target != 0 && target != 90 && target != 180 && target != 270) return;
     gconf_load();
     if (!G_AUTO_ROTATE || paused) { accel_pending_rot = -1; accel_due_ms = 0; return; }
-    if ((target % 180) != (ROT % 180) || target == ROT) {
+    /* Only auto-rotate between portrait orientations (0 <-> 180); never flip landscape (90 <-> 270) */
+    if ((ROT != 0 && ROT != 180) || (target % 180) != (ROT % 180) || target == ROT) {
         if (accel_pending_rot >= 0) logf_("accel: cancelled pending %d (target=%d ROT=%d)", accel_pending_rot, target, ROT);
         accel_pending_rot = -1;
         accel_due_ms = 0;
@@ -1569,7 +1589,7 @@ static void accel_check_due(long long now_t)
     accel_pending_rot = -1;
     accel_due_ms = 0;
     gconf_load();
-    if (paused || !G_AUTO_ROTATE || (target % 180) != (ROT % 180) || target == ROT) return;
+    if (paused || !G_AUTO_ROTATE || (ROT != 0 && ROT != 180) || (target % 180) != (ROT % 180) || target == ROT) return;
     char act[32];
     snprintf(act, sizeof(act), "auto-rotate-%d", target);
     logf_("accel: fire %s (ROT=%d)", act, ROT);
@@ -1653,6 +1673,55 @@ static void tap_read(void)
     }
 }
 
+static void ptkeys_drain(void)
+{
+    if (ptfd < 0) return;
+    struct input_event ev;
+    while (read(ptfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) { }
+}
+
+/* physical page-turn keys (--ptkeys: gpio-keys / fsr_keypad, VD-025):
+   filter EV_KEY value == 2 (kernel auto-repeat) and value == 0, apply 50 ms per-key debounce,
+   and emit atomic key_tap() on value == 1 only so Android InputDispatcher never sees stuck/repeating keys. */
+static void ptkeys_read(void)
+{
+    struct input_event ev;
+    for (;;) {
+        ssize_t n = read(ptfd, &ev, sizeof(ev));
+        if (n == (ssize_t)sizeof(ev)) {
+            if (ev.type != EV_KEY || ev.value != 1) continue;
+            if (paused) continue;
+            long long now = now_ms();
+            if (ev.code < 256) {
+                if (pt_last_ms[ev.code] && now - pt_last_ms[ev.code] < 50) continue;
+                pt_last_ms[ev.code] = now;
+            }
+            int is_up = 0, is_dn = 0;
+            if (ev.code == KEY_PAGEUP || ev.code == KEY_VOLUMEUP || ev.code == KEY_UP || ev.code == KEY_LEFT) is_up = 1;
+            else if (ev.code == KEY_PAGEDOWN || ev.code == KEY_VOLUMEDOWN || ev.code == KEY_DOWN || ev.code == KEY_RIGHT) is_dn = 1;
+            else continue;
+            gconf_load();
+            int eff_swap = (PT_SWAP ? 1 : 0) ^ (ROT == 180 ? 1 : 0);
+            int dir_dn = eff_swap ? is_up : is_dn;
+            int out_code;
+            if (PT_MAP == 1) out_code = dir_dn ? KEY_PAGEDOWN : KEY_PAGEUP;
+            else if (PT_MAP == 2) out_code = dir_dn ? KEY_RIGHT : KEY_LEFT;
+            else out_code = dir_dn ? KEY_VOLUMEDOWN : KEY_VOLUMEUP;
+            logf_("ptkey %d -> %d (map=%d swap=%d rot=%d)", ev.code, out_code, PT_MAP, PT_SWAP, ROT);
+            touch_ts_bump();
+            idle_thaw();
+            epd_cmd("TOUCH\n");
+            key_tap(out_code);
+            if (now - last_poke > 20000) { last_poke = now; action("poke", NULL); }
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        logf_("ptkeys gone (%s), page-turn keys off", n < 0 ? strerror(errno) : "eof");
+        close(ptfd); ptfd = -1;
+        return;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *dev = NULL;
@@ -1677,6 +1746,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rotate") && i + 1 < argc) { ROT = atoi(argv[++i]); ROT_ON = 1; }
         else if (!strcmp(argv[i], "--vw") && i + 1 < argc) VW = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tapdev") && i + 1 < argc) TAPDEV = argv[++i];
+        else if (!strcmp(argv[i], "--ptkeys") && i + 1 < argc) PTDEV = argv[++i];
+        else if (!strcmp(argv[i], "--ptmap") && i + 1 < argc) PT_MAP_CLI = ptmap_parse(argv[++i]);
+        else if (!strcmp(argv[i], "--ptswap") && i + 1 < argc) PT_SWAP_CLI = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--accel") && i + 1 < argc) ACCELDEV = argv[++i];
         else if (!strcmp(argv[i], "--accel-mode") && i + 1 < argc) ACCEL_LEGACY = !strcmp(argv[++i], "legacy");
         else if (!strcmp(argv[i], "--epd-fifo") && i + 1 < argc) EPDF = argv[++i];
@@ -1735,6 +1807,12 @@ int main(int argc, char **argv)
         if (tapfd < 0) fprintf(stderr, "tapdev %s: %s\n", TAPDEV, strerror(errno));
         else if (ioctl(tapfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB tapdev");
     }
+    if (PTDEV && PTDEV[0]) {
+        ptfd = open(PTDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (ptfd < 0) fprintf(stderr, "ptkeys %s: %s\n", PTDEV, strerror(errno));
+        else if (ioctl(ptfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB ptkeys");
+        else logf_("ptkeys: %s map=%d swap=%d", PTDEV, PT_MAP_CLI, PT_SWAP_CLI);
+    }
     if (ACCELDEV && ACCELDEV[0]) {
         accelfd = open(ACCELDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (accelfd < 0) fprintf(stderr, "accel %s: %s\n", ACCELDEV, strerror(errno));
@@ -1766,12 +1844,12 @@ int main(int argc, char **argv)
             dz_on = 0;
             accel_pending_rot = -1;
             accel_due_ms = 0;
-            if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); paused = 1; md = IDLE; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
+            if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); if (ptfd >= 0) ioctl(ptfd, EVIOCGRAB, 0); paused = 1; md = IDLE; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
         }
         if (want_grab) {
             want_grab = 0;
             if (paused) {
-                ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); paused = 0; md = IDLE; prev_any = 0; scroll_sent = 0; dz_on = 0; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0;
+                ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); if (ptfd >= 0) { ioctl(ptfd, EVIOCGRAB, 1); ptkeys_drain(); } paused = 0; md = IDLE; prev_any = 0; scroll_sent = 0; dz_on = 0; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0;
                 struct input_absinfo ai;
                 if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) hw_slot = cur_slot = ai.value;
                 release_android(1, "grabbed again");
@@ -1782,12 +1860,17 @@ int main(int argc, char **argv)
         if (boost_until && now_t >= boost_until) boost_end();
         else if (boost_on && !boost_until && boost_t0 && now_t - boost_t0 >= BOOST_HOLD_MAX_MS) boost_end();
         accel_check_due(now_t);
-        struct pollfd pf[4] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 }, { accelfd, POLLIN, 0 } };
+        struct pollfd pf[5] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 }, { accelfd, POLLIN, 0 }, { ptfd, POLLIN, 0 } };
         /* Exact deadline poll timeout: avoids 100 Hz wakeups during touch hold and removes up to 10 ms jitter on WINDOW_MS / EDGE_HOLD_MS */
         int pto = -1;
         long long dl = -1;
         if (md == PENDING) dl = t_down + WINDOW_MS;
-        else if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) dl = t_down + EDGE_HOLD_MS;
+        else if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) {
+            int as = active_slot();
+            int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+            int dy = sl[as].y - sy;
+            dl = t_down + edge_hold_for(md, dy);
+        }
         else if (md == EDGE_ARM) dl = now_t + 10;
         else if (md == TWO && !two_done && G_TWO_LONG) dl = two_t0 + 2000;
         else if ((md == PASS || md == EDGE_FWD) && !corner_fired && CORNER_MS > 0 && count_active() == 1) dl = t_down + CORNER_MS;
@@ -1799,7 +1882,11 @@ int main(int argc, char **argv)
         if (boost_until) { long long left = boost_until - now_t; if (left < 1) left = 1; if (pto < 0 || left < pto) pto = (int)left; }
         else if (boost_on && boost_t0) { long long left = (boost_t0 + BOOST_HOLD_MAX_MS) - now_t; if (left < 1) left = 1; if (pto < 0 || left < pto) pto = (int)left; }
         if (accel_pending_rot >= 0 && accel_due_ms > 0) { long long left = accel_due_ms - now_t; if (left < 1) left = 1; if (pto < 0 || left < pto) pto = (int)left; }
-        int pr = poll(pf, 4, pto);   /* a negative fd is skipped by poll */
+        int pr = poll(pf, 5, pto);   /* a negative fd is skipped by poll */
+        if (pr > 0 && ptfd >= 0 && (pf[4].revents & (POLLIN | POLLERR | POLLHUP))) {
+            ptkeys_read();
+            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) && !(accelfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
+        }
         if (pr > 0 && accelfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP))) {
             accel_read();
             if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
@@ -1818,10 +1905,15 @@ int main(int argc, char **argv)
                     two_begin();
                 } else { flush_held(); md = PASS; }
             }
-            if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1 && now_ms() - t_down >= EDGE_HOLD_MS) {
-                flush_held();                    /* held still in the edge strip (long press there): let Android have it now */
-                edge_kind = md;
-                md = EDGE_FWD;
+            if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) {
+                int as = active_slot();
+                int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+                int dy = sl[as].y - sy;
+                if (now_ms() - t_down >= edge_hold_for(md, dy)) {
+                    flush_held();                /* held still in the edge strip (long press there): let Android have it now */
+                    edge_kind = md;
+                    md = EDGE_FWD;
+                }
             }
             if (md == EDGE_ARM) eb_armed(count_active(), 0);   /* swipe up and hold: a still finger sends nothing */
             if (md == TWO && !two_done && G_TWO_LONG && now_ms() - two_t0 >= 2000) {
@@ -1914,6 +2006,7 @@ int main(int argc, char **argv)
     if (touch_ts_ptr) { munmap((void *)touch_ts_ptr, sizeof(uint64_t)); touch_ts_ptr = NULL; }
     ioctl(tfd, EVIOCGRAB, 0);
     if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0);
+    if (ptfd >= 0) { ioctl(ptfd, EVIOCGRAB, 0); close(ptfd); ptfd = -1; }
     if (accelfd >= 0) { close(accelfd); accelfd = -1; }
     ioctl(ufd, UI_DEV_DESTROY);
     if (kfd >= 0) ioctl(kfd, UI_DEV_DESTROY);

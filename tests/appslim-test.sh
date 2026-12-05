@@ -22,8 +22,9 @@ grep -q 'KNOBS_PKG' android/packages/VeraHome/src/com/veradroid/home/AppDisplayA
 # list format: "<pkg> <range> @default=lowmem|on|off" or "<pkg> <range> <class>"; every package has exactly one default per range;
 # never the launcher / reader activities or the account / login parts (they are not services / receivers / providers we may touch)
 C=host/pw6/boot/appslim.conf
-bad=$(grep -v '^[[:space:]]*\(#\|$\)' $C | sed 's/[[:space:]]*#.*//' | while read -r p r c rest; do
-    [ -n "$rest" ] && { echo "extra field: $p $c"; continue; }
+bad=$(grep -v '^[[:space:]]*\(#\|$\)' $C | sed 's/[[:space:]]*#.*//' | while read -r p r c flag rest; do
+    [ -n "$rest" ] && { echo "extra field: $p $c $flag $rest"; continue; }
+    case "$flag" in (''|@lowmem) ;; (*) echo "bad flag: $p $c $flag"; continue ;; esac
     case "$p" in (''|*[!A-Za-z0-9._]*) echo "bad package: $p"; continue ;; esac
     case "$r" in ('*'|[0-9]*-|-[0-9]*|[0-9]*-[0-9]*|[0-9]*) ;; (*) echo "bad range: $p $r"; continue ;; esac
     case "$r" in (*[!0-9*-]*|*-*-*) echo "bad range: $p $r"; continue ;; esac
@@ -48,12 +49,13 @@ com.example.big 100-199 @default=lowmem
 com.example.big 100-199 com.example.big.PushService      # push
 com.example.big 100-199 com.example.big.Gone             # not in the installed version
 com.example.big 100-199 com.example.big.Keep$Inner
+com.example.big 100-199 com.example.big.LowMemOnly @lowmem
 com.example.big 200- @default=on
 com.example.big 200- com.example.big.NewPush
 com.example.off * @default=off
 com.example.off * com.example.off.Daemon
 CONF
-printf '%s\n' com.example.big.PushService 'com.example.big.Keep$Inner' com.example.big.AppOff com.example.big.NewPush > $T/pm/classes.com.example.big
+printf '%s\n' com.example.big.PushService 'com.example.big.Keep$Inner' com.example.big.LowMemOnly com.example.big.AppOff com.example.big.NewPush > $T/pm/classes.com.example.big
 printf '%s\n' com.example.off.Daemon > $T/pm/classes.com.example.off
 echo 'com.example.big.Keep$Inner 1' > $T/pm/state.com.example.big        # the app had enabled this one itself
 cat > $T/bin/service <<'SVC'
@@ -92,11 +94,12 @@ echo 150 > $T/pm/vc.com.example.big; echo 7 > $T/pm/vc.com.example.off; pkgxml
 out=$(run 'appslim_all boot; cat $X/appknobs.pkg')
 [ "$(state com.example.big com.example.big.PushService)" = 2 ] || fail "512 MB: PushService not disabled: $out"
 [ "$(state com.example.big 'com.example.big.Keep$Inner')" = 2 ] || fail "512 MB: Keep\$Inner not disabled"
+[ "$(state com.example.big com.example.big.LowMemOnly)" = 2 ] || fail "512 MB: @lowmem LowMemOnly not disabled"
 [ -z "$(state com.example.off com.example.off.Daemon)" ] || fail "default off app was touched"
 grep -qx 'com.example.big.PushService 0' $T/sys/appslim/com.example.big.list || fail "record misses the previous state 0"
 grep -qx 'com.example.big.Keep$Inner 1' $T/sys/appslim/com.example.big.list || fail "record misses the previous state 1"
 grep -q 'Gone' $T/sys/appslim/com.example.big.list && fail "a class missing from this version was recorded"
-printf '%s\n' "$out" | grep -q '^com.example.big SLIM|.*停用了 2 个' || fail "knob line missing: $out"
+printf '%s\n' "$out" | grep -q '^com.example.big SLIM|.*停用了 3 个' || fail "knob line missing: $out"
 printf '%s\n' "$out" | grep -q '^com.example.off SLIM|' || fail "knob line for an installed off-by-default app missing"
 # idempotent: a second run sets nothing
 n0=$(calls); run 'appslim_all boot' >/dev/null; [ "$(calls)" = "$n0" ] || fail "second run changed state again"
@@ -119,6 +122,7 @@ rm -f $T/w/kfb/appprof
 echo 'com.example.big u SLIM=1' > $T/w/kfb/appprof
 ( MEMKB=1000000 run 'appslim_apply com.example.big appset' ) >/dev/null
 [ "$(state com.example.big com.example.big.PushService)" = 2 ] || fail "1 GB + SLIM=1: not disabled"
+[ "$(state com.example.big com.example.big.LowMemOnly)" = 0 ] || fail "1 GB + SLIM=1: @lowmem LowMemOnly should stay enabled"
 # upgrade to a version with another list: old entries restored, new ones applied
 echo 250 > $T/pm/vc.com.example.big; pkgxml; rm -f $T/w/kfb/appprof
 ( MEMKB=1000000 run 'appslim_all update' ) >/dev/null

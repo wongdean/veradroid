@@ -136,6 +136,7 @@ saver_exit_check() {
     [ "$s0" -ge 1700000000 ] && [ "$now" -gt "$s0" ] && [ $((now - s0)) -lt 2592000 ] && [ $((now - s0)) -ge $((h * 3600)) ] || return 0
     t "screensaver: android was frozen for $(((now - s0) / 60)) min (SAVER_EXIT_H=$h): exiting android instead of thawing"
     rm -f $W/saver.t0
+    rmdir "$W/sleep.lock" 2>/dev/null
     type log_release >/dev/null 2>&1 && log_release
     VD_STOP_REASON=saver-exit sh $VD/boot/stop.sh >/dev/null 2>&1
     exit 0
@@ -147,6 +148,7 @@ saver_exit_check() {
 # 现在放到脱离的后台进程里，低优先级、同一时间只跑一个，关键路径上一点 IO 都不碰。
 sleep_test_note() { # sleep.ok | wake.ok
     type tset >/dev/null 2>&1 && type test_on >/dev/null 2>&1 && test_on || return 0
+    [ -f "$TDIR/selftest.done" ] && [ -n "$(tget wake.ok)" ] && return 0
     case "$1" in
     sleep.ok) [ -f $W/saver_frozen ] || return 0 ;;
     wake.ok) [ -n "$(tget sleep.ok)" ] || return 0 ;;
@@ -182,6 +184,25 @@ sleep_plog() {
     printf '[%s up=%s] %s\n' "$(date '+%F %T' 2>/dev/null)" "${spl_up:-?}" "$*" >> "$spl_f" 2>/dev/null
 }
 sleep_apply() { # saver | active
+    if ! mkdir "$W/sleep.lock" 2>/dev/null; then
+        _sl_m=$(stat -c %Y "$W/sleep.lock" 2>/dev/null)
+        _sl_n=$(date +%s 2>/dev/null)
+        case "$_sl_m:$_sl_n" in
+            ''|*[!0-9:]*) return 0 ;;
+        esac
+        if [ -n "$_sl_m" ] && [ -n "$_sl_n" ] && [ $((_sl_n - _sl_m)) -gt 15 ]; then
+            rmdir "$W/sleep.lock" 2>/dev/null
+            mkdir "$W/sleep.lock" 2>/dev/null || return 0
+        else
+            return 0
+        fi
+    fi
+    sleep_apply_body "$1"
+    _sa_rc=$?
+    rmdir "$W/sleep.lock" 2>/dev/null
+    return $_sa_rc
+}
+sleep_apply_body() { # saver | active
     sa_cur=$(cat $W/sleep.cur 2>/dev/null)
     case "$1" in
     saver)
@@ -269,7 +290,13 @@ sleep_apply() { # saver | active
             t "screensaver off: display bridge was gone, restarting it"
             display_start 3>&-
         fi
-        epd_send FULL
+        if ! epd_send FULL; then
+            sleep_plog "wake active: epd_send FULL failed, retrying after 500ms"
+            usleep 500000 2>/dev/null || sleep 1
+            epd_send FULL || sleep_plog "wake active: epd_send FULL retry failed"
+        fi
+        # 兜底盖掉 Kindle 原生 blanket 晚到的「正在唤醒」遮罩（Colorsoft 长休眠后偶发）
+        ( usleep 800000 2>/dev/null || sleep 1; [ ! -f "$X/ctl/sleep" ] && [ "$(cat "$W/sleep.cur" 2>/dev/null)" = active ] && epd_send FULL ) </dev/null >/dev/null 2>&1 3>&- &
         t "screensaver off, android thawed"
         sleep_plog "wake active (thawed, display restored)"
         # 休眠期间充电/耗电后 Android（healthd）刚解冻，不等 watchdog（最长 120s 轮询）：立即触发电池 uevent 并更新 ctl/status
@@ -303,9 +330,8 @@ sleep_reconcile() {
     sr_raw=$(sleep_raw_state)
     case "$sr_raw" in
     active|charging) rm -f $W/sleep.powerd_stuck; sr_s=active ;;
-    screenSaver|screenSaverOn) rm -f $W/sleep.powerd_stuck; sr_s=saver ;;
-    suspended|suspending|sleeping|readyToSuspend)
-        # 刚从 powerd 卡死在 readyToSuspend 强制唤醒过：忽略滞留的 readyToSuspend，避免下一秒又把 Android 冻回去
+    screenSaver|screenSaverOn|suspended|suspending|sleeping|readyToSuspend)
+        # 刚从 powerd 卡死态强制唤醒过：忽略滞留的 screenSaver / readyToSuspend，直到真正的 active|charging 清除标记
         [ -f $W/sleep.powerd_stuck ] && return 0
         sr_s=saver ;;
     *) return 0 ;;
@@ -340,7 +366,7 @@ sleep_reconcile() {
 # 开机以来的秒数 -> $sw_n（读 /proc/uptime，不 fork）
 sw_now() { sw_n=; read -r sw_n _ < /proc/uptime 2>/dev/null; sw_n=${sw_n%%.*}; case "$sw_n" in ''|*[!0-9]*) sw_n=$(date +%s) ;; esac; }
 sleep_poll_saver() {
-    sp_i=0; sp_stuck_t0=; sp_to_n=0
+    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0
     while kill -0 "$me" 2>/dev/null && [ -f $W/sleep.pid ]; do
         sp_c=; read -r sp_c < $W/sleep.cur 2>/dev/null
         [ "$sp_c" = saver ] || [ -f $W/saver_frozen ] || return 0
@@ -349,21 +375,41 @@ sleep_poll_saver() {
         sp_raw=$(sleep_raw_state)
         case "$sp_raw" in
         active|charging)
-            sp_stuck_t0=; sp_to_n=0; rm -f $W/sleep.powerd_stuck
+            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
             sleep_apply active
             return 0 ;;
         screenSaver|screenSaverOn|readyToSuspend|suspending|suspended|sleeping)
-            sp_stuck_t0=; sp_to_n=0; rm -f $W/sleep.powerd_stuck ;;
+            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck ;;
         __TIMEOUT__)
-            if [ -f $W/saver_frozen ] || [ -f $X/ctl/sleep ]; then
-                sp_to_n=$((sp_to_n + 1))
-                if [ "$sp_to_n" -ge 3 ]; then
-                    t "sleep: powerd unresponsive (timeouts=${sp_to_n}) while saver/frozen: forcing thaw and display restore"
-                    sleep_plog "powerd unresponsive (to=${sp_to_n}) -> forced wake"
-                    touch $W/sleep.powerd_stuck
+            # 屏保中 lipc-get-prop 超时不直接视为唤醒；连续 >=2 次超时时额外探测 isScreenSaver，确认已离屏保（0）才触发唤醒
+            sp_to_n=$((sp_to_n + 1)); sp_unk_n=0
+            if [ "$sp_to_n" -ge 2 ]; then
+                sp_ss=$(vd_timeout 5 lipc-get-prop com.lab126.powerd isScreenSaver 2>/dev/null | tr -d ' \r\n')
+                if [ "$sp_ss" = 0 ]; then
+                    t "sleep: lipc-get-prop timed out (${sp_to_n}x) but isScreenSaver=0; waking"
+                    sleep_plog "lipc timeout (${sp_to_n}x) + isScreenSaver=0 -> wake"
+                    sp_stuck_t0=; sp_to_n=0; rm -f $W/sleep.powerd_stuck
                     sleep_apply active
                     return 0
                 fi
+                if [ "$sp_to_n" -eq 2 ] || [ $((sp_to_n % 10)) -eq 0 ]; then
+                    t "sleep: lipc-get-prop timed out (${sp_to_n}x) while in saver (isScreenSaver=${sp_ss:-err}); staying in saver"
+                    sleep_plog "lipc timeout (${sp_to_n}x) in saver (isScreenSaver=${sp_ss:-err})"
+                fi
+            fi ;;
+        *)
+            sp_unk_n=$((sp_unk_n + 1)); sp_to_n=0
+            sp_ss=$(vd_timeout 5 lipc-get-prop com.lab126.powerd isScreenSaver 2>/dev/null | tr -d ' \r\n')
+            if [ "$sp_ss" = 0 ]; then
+                t "sleep: unrecognized powerd state '${sp_raw:-empty}' but isScreenSaver=0; waking"
+                sleep_plog "unrecognized state '${sp_raw:-empty}' + isScreenSaver=0 -> wake"
+                sp_stuck_t0=; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
+                sleep_apply active
+                return 0
+            fi
+            if [ "$sp_unk_n" -eq 1 ] || [ $((sp_unk_n % 10)) -eq 0 ]; then
+                t "sleep: unrecognized powerd state '${sp_raw:-empty}' (${sp_unk_n}x, isScreenSaver=${sp_ss:-err}); staying in saver"
+                sleep_plog "unrecognized state '${sp_raw:-empty}' (${sp_unk_n}x, isScreenSaver=${sp_ss:-err})"
             fi ;;
         esac
     done
