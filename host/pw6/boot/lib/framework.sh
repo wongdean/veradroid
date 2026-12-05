@@ -223,9 +223,23 @@ pm_pending_guard() {
     t "kindle: $PM_PENDING was $pg_sz bytes (over 64 KB the Kindle hangs at the boot logo): kept the newest $(wc -c < "$PM_PENDING" | tr -d ' ') bytes"
     return 0
 }
+# 用户在 $VD/block_ota 写 1 时，停止 Kindle 后台 OTA 服务（otaupd / otav3）。
+# dm-verity 机型无法持久改写只读根分区，但 upstart stop 在本次开机内不会 respawn，
+# 且 FW_BASE 不包含它们，返回 Kindle 界面后也不会重启这两个服务。
+fw_block_kindle_ota() {
+    [ -f "$VD/block_ota" ] && [ "$(cat "$VD/block_ota" 2>/dev/null)" = "1" ] || return 0
+    command -v lipc-set-prop >/dev/null 2>&1 && lipc-set-prop com.lab126.ota autoInstall 0 >/dev/null 2>&1 || true
+    for _ota_svc in otaupd otav3; do
+        if initctl status "$_ota_svc" 2>/dev/null | grep -q "start/"; then
+            stop "$_ota_svc" >/dev/null 2>&1 && t "fw: stopped $_ota_svc ($VD/block_ota=1)"
+        fi
+    done
+    return 0
+}
 framework_stop() {
     mkdir -p $FWD $SYS || return 1
     pm_pending_guard
+    fw_block_kindle_ota
     framework_paused && { t "kindle ui already paused"; return 0; }
     fb_geom
     [ -n "$FB_STRIDE" ] && [ -n "$FB_ROWS" ] || { t "cannot read fb geometry"; return 1; }
