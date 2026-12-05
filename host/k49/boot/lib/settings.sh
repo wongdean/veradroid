@@ -265,7 +265,7 @@ settings_load() {
     # 挂载表里、就在用户存储下面，而且这种模式下 freezer 组里其实没有 Android 的进程（container_start 没有把它们放进去），
     # “冻结返回”等于 Android 原样在 Kindle 界面后面接着跑。用户报告（KT6 5.17）退出后 USB 连电脑不正常、要重启才好。
     # 这种机型上返回 Kindle 一律完全退出：回到 Kindle 以后用户存储上不留任何 VeraDroid 的挂载、进程和 loop 设备（代价是再进来要重新开机）。
-    if { [ -e "$VD/test-hostns" ] || [ ! -e /proc/self/ns/pid ]; } && [ "$RETURN_MODE" != off ]; then RETURN_MODE=off; RETURN_MODE_FORCED=hostns; fi
+    if { { type hostns >/dev/null 2>&1 && hostns; } || [ -e "$VD/test-hostns" ] || [ ! -e /proc/self/ns/pid ] || [ ! -e /proc/self/ns/net ] || [ ! -c /dev/net/tun ]; } && [ "$RETURN_MODE" != off ]; then RETURN_MODE=off; RETURN_MODE_FORCED=hostns; fi
 }
 
 # 流畅度档位（KFB_SMOOTH，全局与应用统一 4 档，参考文石刷新规则；0 = 自定义）
@@ -273,10 +273,10 @@ settings_load() {
 SMOOTH_KEYS="KFB_PACE KFB_HOLD KFB_CLEAN KFB_REAGL_MIN KFB_MODE KFB_SETTLE KFB_SCROLLWFM KFB_SCROLLDU KFB_SCROLLDELAY KFB_GCN"
 smooth_apply() {
     case "$KFB_SMOOTH" in
-        1) KFB_PACE=1; KFB_HOLD=0;  KFB_CLEAN=0;   KFB_REAGL_MIN=85; KFB_MODE=2; KFB_SCROLLWFM=0; KFB_SCROLLDU=0;   KFB_SCROLLDELAY=400 ;;
-        2) KFB_PACE=1; KFB_HOLD=60; KFB_CLEAN=350; KFB_REAGL_MIN=30; KFB_MODE=0; KFB_SCROLLWFM=0; KFB_SCROLLDU=300; KFB_SCROLLDELAY=350; [ "${KFB_GCN:-0}" = 0 ] && [ "${KFB_FLASH:-8}" != 0 ] && KFB_GCN=20 ;;
-        3) KFB_PACE=0; KFB_HOLD=70; KFB_CLEAN=0;   KFB_REAGL_MIN=25; KFB_MODE=1; KFB_SETTLE=100;  KFB_SCROLLWFM=0;  KFB_SCROLLDU=0 ;;
-        4) KFB_PACE=1; KFB_HOLD=0;  KFB_CLEAN=0;   KFB_REAGL_MIN=90; KFB_MODE=2; KFB_SCROLLWFM=1; KFB_SCROLLDU=0;   KFB_SCROLLDELAY=350; [ "${KFB_GCN:-0}" = 0 ] && [ "${KFB_FLASH:-8}" != 0 ] && KFB_GCN=15 ;;
+        1) KFB_PACE=1; KFB_HOLD=0;  KFB_CLEAN=260; KFB_REAGL_MIN=75; KFB_MODE=2; KFB_SCROLLWFM=0; KFB_SCROLLDU=0;   KFB_SCROLLDELAY=260; [ "${KFB_GCN:-0}" = 0 ] && [ "${KFB_FLASH:-8}" != 0 ] && KFB_GCN=15 ;;
+        2) KFB_PACE=1; KFB_HOLD=35; KFB_CLEAN=240; KFB_REAGL_MIN=22; KFB_MODE=0; KFB_SCROLLWFM=0; KFB_SCROLLDU=240; KFB_SCROLLDELAY=240; [ "${KFB_GCN:-0}" = 0 ] && [ "${KFB_FLASH:-8}" != 0 ] && KFB_GCN=18 ;;
+        3) KFB_PACE=0; KFB_HOLD=35; KFB_CLEAN=0;   KFB_REAGL_MIN=20; KFB_MODE=1; KFB_SETTLE=50;   KFB_SCROLLWFM=0;  KFB_SCROLLDU=0; KFB_IMG=25 ;;
+        4) KFB_PACE=1; KFB_HOLD=0;  KFB_CLEAN=300; KFB_REAGL_MIN=85; KFB_MODE=2; KFB_SCROLLWFM=1; KFB_SCROLLDU=0;   KFB_SCROLLDELAY=260; [ "${KFB_GCN:-0}" = 0 ] && [ "${KFB_FLASH:-8}" != 0 ] && KFB_GCN=12 ;;
         *) KFB_SMOOTH=0 ;;
     esac
 }
@@ -370,11 +370,12 @@ settings_apply() {
             t "settings: SYSTEM_FONT rejected"
         fi
     fi
-    sa_dns_ch=0; sa_flash_ch=0
+    sa_dns_ch=0; sa_flash_ch=0; sa_anim_ch=0
     grep -q '^DNS_MODE=' "$sfile.upd" 2>/dev/null && sa_dns_ch=1
-    grep -q '^KFB_FLASH=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
+    grep -qE '^KFB_(FLASH|SMOOTH|CONTRAST|LIGHTF|DARKEN|MODE)=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
+    grep -q '^KFB_ANIM_MODE=' "$sfile.upd" 2>/dev/null && sa_anim_ch=1
     rm -f "$sfile" "$sfile.upd" "$sfile.conf"
-    if [ "$sa_flash_ch" = 1 ] && type appprof_fg >/dev/null 2>&1; then
+    if { [ "$sa_flash_ch" = 1 ] || [ "$sa_anim_ch" = 1 ]; } && type appprof_fg >/dev/null 2>&1; then
         sa_pkg=$(cat $W/appprof.pkg 2>/dev/null)
         if [ -n "$sa_pkg" ]; then
             rm -f $W/appprof.pkg
@@ -389,10 +390,16 @@ settings_apply() {
     # 手势开关：输入程序每次触摸前看这个标记文件（先写手势，不被 ndc / 显示桥阻塞）
     if [ "$KFB_GESTURES" = 0 ]; then touch $W/nogestures; else rm -f $W/nogestures; fi
     gestures_write
+    type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
     # ANIM 必须先于 SET：显示桥收到 SET 会立刻重绘，若 ANIM 在后面，这次重绘仍用旧步数，
     # 下一条 P/D 又可能先碰到旧缓冲，导致“设置里选了 6 步，日志还是 12”。
-    epd_send ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN
+    [ "${KFB_ANIM_MODE:-0}" != 0 ] && [ "${KFB_SWIPE:-1}" = 0 ] && KFB_SWIPE=2
     epd_send SWIPEOK ${KFB_SWIPE:-1}
+    if [ "$(cat $W/appprof.pkg 2>/dev/null)" = home ]; then
+        epd_send ANIM 0
+    else
+        epd_send ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN
+    fi
     epd_send SET $KFB_CONTRAST $KFB_DITHER $KFB_FLASH $KFB_INVERT $KFB_MODE $KFB_SETTLE ${KFB_LIGHTF:-0} ${KFB_DARKEN:-0}
     epd_send HOLD ${KFB_HOLD:-70}
     epd_send_smooth
@@ -439,7 +446,7 @@ dns_apply() {
         [ -n \"\$nid\" ] || nid=\$(dumpsys connectivity 2>/dev/null | sed -n '/NetworkAgentInfo.* - \([0-9][0-9]*\)/s/.* - \([0-9][0-9]*\).*/\1/p' | tail -n 1)
         if [ -z \"\$nid\" ] && [ -r /data/misc/net/rt_tables ]; then
             while read -r tn nm _; do
-                case \"\$nm\" in eth0|wlan0)
+                case \"\$nm\" in eth0|wlan0|mlan0)
                     case \"\$tn\" in *[!0-9]*|'') ;; *) [ \"\$tn\" -ge 1100 ] && { nid=\$((tn - 1000)); break; } ;; esac ;;
                 esac
             done < /data/misc/net/rt_tables

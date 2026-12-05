@@ -165,6 +165,7 @@ do_exit() {
         if android_freeze; then
             touch $W/frozen
             cpu_gov_restore 2>/dev/null || true   # android_freeze 切到 powersave 是给屏保用的；回到 Kindle 界面要恢复原来的调速器
+            type ktch_boost_restore >/dev/null 2>&1 && ktch_boost_restore 2>/dev/null || true
             input_release
             wifi_ps_restore 2>/dev/null || true   # 回到 Kindle：Wi-Fi 省电交还 Kindle（WIFI_PS=off / auto 临时关掉的）
             wifi_restore_iface 2>/dev/null || true   # 回到 Kindle：清除 disableInterfaces.wifi=(1)，避免原生 Kindle Wi-Fi 失效
@@ -468,6 +469,8 @@ watchdog() {
                 [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1 && bgnice_tick     # 后台应用降优先级（bgnice.sh）
                 [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
                 [ -f $W/booted ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
+                type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge
+                type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
             fi
             [ -f $W/booted ] && type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
         fi

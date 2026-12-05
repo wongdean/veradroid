@@ -253,6 +253,19 @@ net_offline_sync() { # none | <sig>：Kindle 没网时拉下 eth0 并暂停 slir
         t "net: kindle online, slirp resumed & eth0 up"
     fi
 }
+# Record verified probe result and sync $W/net.sig so net_watch_tick does not re-fire change on the same interface.
+_net_ok() {
+    _no_tag=$1; _no_ext=$2
+    if [ "$_no_tag" = ok ]; then
+        [ "$nh_why" = periodic ] || t "net check ($nh_why): ok ($NP_OK)"
+    else
+        t "net: repaired ($nh_why$_no_ext): ok ($NP_OK)"
+    fi
+    [ -s $W/netheal.sig ] && [ "$(net_sig 2>/dev/null)" = "$(cat $W/netheal.sig 2>/dev/null)" ] && cp -f $W/netheal.sig $W/net.sig 2>/dev/null
+    read -r _no_up _ < "${NET_UPTIME:-/proc/uptime}" 2>/dev/null
+    [ -n "$_no_up" ] || _no_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    echo "${_no_up%%.*} $_no_tag" > $W/net.last; rm -f $W/net.fail; return 0
+}
 # $1 = 为什么查（resume / thaw / change / periodic / manual）。在后台跑；同时只有一个。
 net_heal() {
     [ -f $W/booted ] || return 0
@@ -293,7 +306,7 @@ net_heal() {
     sleep ${NET_SETTLE_S:-3}
     net_frozen && { t "net check ($nh_why): android frozen/saver before probe, skipping"; return 0; }
     net_probe; nh_pr=$?
-    [ $nh_pr = 0 ] && { [ "$nh_why" = periodic ] || t "net check ($nh_why): ok ($NP_OK)"; echo "$(cut -d. -f1 /proc/uptime) ok" > $W/net.last; rm -f $W/net.fail; return 0; }
+    [ $nh_pr = 0 ] && { _net_ok ok ""; return 0; }
     # 2 = Android 没在跑（崩溃 / 正在停止）：不是网络的问题，别去“修”（以前走到下面重启 slirp，$P 是空的）
     [ $nh_pr = 2 ] && { t "net check ($nh_why): android is not running, skipping"; return 0; }
     net_frozen && { t "net check ($nh_why): android frozen/saver during probe, skipping repair"; return 0; }
@@ -325,10 +338,10 @@ net_heal() {
         net_slirp_restart; sleep 12
     fi
     net_frozen && { t "net check ($nh_why): android frozen/saver during repair, skipping"; return 0; }
-    if net_probe; then t "net: repaired ($nh_why): ok ($NP_OK)"; echo "$(cut -d. -f1 /proc/uptime) repaired" > $W/net.last; rm -f $W/net.fail; return 0; fi
+    if net_probe; then _net_ok repaired ""; return 0; fi
     sleep 15
     net_frozen && { t "net check ($nh_why): android frozen/saver during repair retry, skipping"; return 0; }
-    if net_probe; then t "net: repaired ($nh_why, slow): ok ($NP_OK)"; echo "$(cut -d. -f1 /proc/uptime) repaired" > $W/net.last; rm -f $W/net.fail; return 0; fi
+    if net_probe; then _net_ok repaired ", slow"; return 0; fi
     net_frozen && { t "net check ($nh_why): android frozen/saver after repair, skipping"; return 0; }
     net_host_up || { t "net check ($nh_why): kindle lost network during repair, skipping"; return 0; }
     net_sig > $W/net.fail 2>/dev/null
@@ -372,7 +385,18 @@ net_heal_kick() {
 net_watch_tick() {
     [ -f $W/booted ] || return 0
     nw_s=$(net_sig); read -r nw_now _ < "${NET_UPTIME:-/proc/uptime}" 2>/dev/null; nw_now=${nw_now%%.*}
+    # Skip transient offline sync while net_heal runs or within 25s of wake (prevents eth0 down/up flap during Wi-Fi re-assoc).
+    _nw_grace=0
+    if [ "$nw_s" = none ]; then
+        if [ -d $W/netheal.lock ]; then
+            _nw_grace=1
+        elif [ -r $W/sleep.wake_up ]; then
+            read -r _nw_wu < $W/sleep.wake_up 2>/dev/null
+            [ -n "$_nw_wu" ] && [ $((nw_now - ${_nw_wu%%.*})) -lt 25 ] 2>/dev/null && _nw_grace=1
+        fi
+    fi
     if [ "$nw_s" != "$(cat $W/net.sig 2>/dev/null)" ]; then
+        [ "$_nw_grace" = 1 ] && return 0
         if [ ! -f $W/net.sig ]; then
             echo "$nw_s" > $W/net.sig; echo "$nw_now start" > $W/net.last
             net_offline_sync "$nw_s"
@@ -383,7 +407,7 @@ net_watch_tick() {
         [ "$nw_s" = none ] || { t "net: kindle network changed: $nw_s"; net_heal_kick change; }
         return 0
     fi
-    net_offline_sync "$nw_s"
+    [ "$_nw_grace" = 1 ] || net_offline_sync "$nw_s"
     [ "${NET_CHECK_S:-600}" -gt 0 ] 2>/dev/null || return 0
     [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
     read -r nw_l _ < $W/net.last 2>/dev/null

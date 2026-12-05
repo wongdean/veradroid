@@ -199,4 +199,108 @@ echo "$out_wcg" | grep -q '^NEW=1$' || fail "newest cache file wrongly pruned: $
 echo "$out_wcg" | grep -q '^DL=keep$' || fail "downloader dir touched by cache guard: $out_wcg"
 echo "$out_wcg" | grep -q '^DB=db$' || fail "databases touched by cache guard: $out_wcg"
 
+# ---- 7. KT7 CPU/ktch boost fixes, lzo-rle, net.sig/wake grace, and 2.0.22-2.0.25 ports ----
+out_zr2=$(T="$T" sh -c '
+    lowmem_ram() { return 1; }
+    . host/pw6/boot/lib/memory.sh
+    echo "lzo lzo-rle" > "$T/zram/comp_algorithm"
+    zram_algo_lz4 "$T/zram"; echo "RLE_H=$(cat $T/zram/comp_algorithm)"
+    lowmem_ram() { return 0; }
+    echo "lzo lzo-rle" > "$T/zram/comp_algorithm"
+    zram_algo_lz4 "$T/zram"; echo "RLE_L=$(cat $T/zram/comp_algorithm)"
+' 2>&1) || fail "zram lzo-rle test crashed: $out_zr2"
+echo "$out_zr2" | grep -q '^RLE_H=lzo-rle$' || fail "zram did not prefer lzo-rle over lzo (high): $out_zr2"
+echo "$out_zr2" | grep -q '^RLE_L=lzo-rle$' || fail "zram did not prefer lzo-rle over lzo (low): $out_zr2"
+
+mkdir -p "$T/boost/ktch" "$T/boost/pol" "$T/boost/w"
+printf 'system boot ref cnt = 1\n' > "$T/boost/sysboost"
+printf '1\n' > "$T/boost/ktch/tb_enable"
+: > "$T/boost/pol/scaling_min_freq"
+out_bst=$(W="$T/boost/w" SYS_BOOST_NODE="$T/boost/sysboost" KTCH_DIR="$T/boost/ktch" KTCH_CPUPOLICY="$T/boost/pol" sh -c '
+    t() { echo "$*"; }
+    lowmem_ram() { return 1; }
+    . host/pw6/boot/lib/memory.sh
+    cpu_boost_unwedge
+    echo "SYS1=$(cat $SYS_BOOST_NODE)"
+    printf "system boot ref cnt = 0\n" > "$SYS_BOOST_NODE"
+    cpu_boost_unwedge
+    BOOST_MS=150; ktch_boost_sync
+    echo "TB1=$(cat $KTCH_DIR/tb_enable) ORIG=$(cat $W/ktch_tb.orig 2>/dev/null)"
+    ktch_boost_restore
+    echo "RESTORE=$(cat $KTCH_DIR/tb_enable) LEFT=$([ -f $W/ktch_tb.orig ] && echo 1 || echo 0)"
+' 2>&1) || fail "boost test crashed: $out_bst"
+echo "$out_bst" | grep -q '^SYS1=disable$' || fail "cpu_boost_unwedge did not write disable: $out_bst"
+echo "$out_bst" | grep -q '^TB1=0 ORIG=1$' || fail "ktch_boost_sync did not disable tb_enable and save orig: $out_bst"
+echo "$out_bst" | grep -q '^RESTORE=1 LEFT=0$' || fail "ktch_boost_restore did not restore tb_enable: $out_bst"
+for h in pw6 k49 legacy; do
+    grep -q 'ktch_boost_restore' "host/$h/boot/lib/watchdog.sh" || fail "$h watchdog.sh missing ktch_boost_restore on do_exit"
+    grep -q 'cpu_boost_unwedge' "host/$h/boot/lib/watchdog.sh" || fail "$h watchdog.sh missing cpu_boost_unwedge"
+    grep -q 'cpu_boost_unwedge' "host/$h/boot/lib/sleep.sh" || fail "$h sleep.sh missing cpu_boost_unwedge on active"
+    grep -q 'cpu_boost_unwedge' "host/$h/boot/veradroid.sh" || fail "$h veradroid.sh missing cpu_boost_unwedge on thaw"
+done
+
+# Double net_heal + wake eth0 grace tests
+NW2=$T/nw2; NX2=$NW2/kfb; mkdir -p "$NX2"
+echo "500.00 0" > "$T/up2"
+out_nw2=$(W="$NW2" X="$NX2" NET_UPTIME="$T/up2" sh -c '
+    LOG=$W/log; : > $LOG; : > $W/kicks
+    t() { echo "$*" >> $LOG; }
+    vd_timeout() { shift; "$@"; }
+    vd_in() { echo fake_nsenter; }
+    fake_nsenter() { echo "NS $*" >> $W/ns; return 0; }
+    kill() { echo "KILL $*" >> $W/kill; return 0; }
+    hostns() { return 1; }
+    sleep() { :; }
+    . host/pw6/boot/lib/network.sh
+    : > $W/booted
+    echo "12345" > $W/slirp.pid
+    echo "wlan0 10 10.0.0.2/24 10.0.0.1 10.0.0.1," > $W/net.sig
+    echo "wlan0 11 10.0.0.2/24 10.0.0.1 10.0.0.1," > $W/sig
+    net_sig() { cat $W/sig; }
+    net_host_up() { return 0; }
+    net_slirp_dns() { :; }
+    net_probe() { NP_OK=ok; return 0; }
+    net_heal resume
+    echo "SYNC_SIG=$(cat $W/net.sig)"
+    net_heal_kick() { echo "$1" >> $W/kicks; }
+    net_watch_tick
+    echo "DUP_KICKS=$(wc -l < $W/kicks | tr -d " ")"
+    # Transient none within 25s wake_up grace must NOT tear down eth0
+    echo 490 > $W/sleep.wake_up
+    echo "none" > $W/sig
+    net_host_up() { return 1; }
+    net_watch_tick
+    echo "GRACE_OFF=$([ -f $W/net.offline ] && echo 1 || echo 0)"
+    # Past 25s wake grace -> tears down eth0 cleanly
+    echo "530.00 0" > $NET_UPTIME
+    net_watch_tick
+    echo "LATE_OFF=$([ -f $W/net.offline ] && echo 1 || echo 0)"
+' 2>&1) || fail "net double-heal/grace test crashed: $out_nw2"
+echo "$out_nw2" | grep -q '^SYNC_SIG=wlan0 11 10.0.0.2/24 10.0.0.1 10.0.0.1,$' || fail "net_heal resume did not sync net.sig: $out_nw2"
+echo "$out_nw2" | grep -q '^DUP_KICKS=0$' || fail "net_watch_tick re-kicked change after net_heal resume: $out_nw2"
+echo "$out_nw2" | grep -q '^GRACE_OFF=0$' || fail "net_watch_tick tore down eth0 within 25s wake grace: $out_nw2"
+echo "$out_nw2" | grep -q '^LATE_OFF=1$' || fail "net_watch_tick did not sync offline after wake grace expired: $out_nw2"
+
+# Upstream 2.0.22-2.0.25 ports: thirds/exclude fix, appprof 8-key global protect, home ANIM 0, mlan0 DNS
+grep -q 'excl && !strcmp(G_EB\[t\], "back")' input/vinput.c || fail "vinput.c missing 2.0.22 thirds back-exclude fix"
+grep -q 'H > 1800 && EDGE > 0 && EDGE < 160' input/vinput.c || fail "vinput.c missing 2.0.22 tall-panel EDGE scaling"
+grep -q 'sensor_sync();' input/vinput.c || fail "vinput.c lost KT7 sensor_sync gating"
+for h in pw6 k49 legacy; do
+    grep -q 'KFB_REAGL_MIN' "host/$h/boot/lib/appprof.sh" || fail "$h appprof.sh missing 2.0.23 8-key protection"
+    grep -q 'home' "host/$h/boot/lib/settings.sh" && grep -q 'epd_send ANIM 0' "host/$h/boot/lib/settings.sh" || fail "$h settings.sh missing home ANIM 0"
+    grep -q 'eth0|wlan0|mlan0' "host/$h/boot/lib/settings.sh" || fail "$h settings.sh missing mlan0 DNS case"
+done
+
+AP7=$T/ap7; mkdir -p "$AP7/vd/boot" "$AP7/sys" "$AP7/w/kfb"
+cp host/pw6/boot/appprofiles.conf "$AP7/vd/boot/"
+printf 'KFB_SMOOTH=3\nKFB_FLASH=0\n' > "$AP7/sys/settings.conf"
+out_ap7=$(VD="$AP7/vd" SYS="$AP7/sys" W="$AP7/w" X="$AP7/w/kfb" sh -c '
+    t() { :; }; settings_load() { :; }; epd_send() { :; }
+    . host/pw6/boot/lib/appprof.sh
+    appprof_init
+    appprof_fg com.tencent.weread.eink
+    echo "WRAP=$(tr "\n" ";" < $SYS/settings.app 2>/dev/null)"
+' 2>&1) || fail "appprof global protection test crashed: $out_ap7"
+echo "$out_ap7" | grep -q '^WRAP=$' || fail "appprof built-in rule overwrote global KFB_SMOOTH/KFB_FLASH: $out_ap7"
+
 echo "PASS kt7-power-slim"

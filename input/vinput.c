@@ -1087,8 +1087,11 @@ static void handle_frame(struct input_event *fr, int n)
             if (as < 0 || as >= MAXSLOT) as = 0;
             int sx = sl[as].sx >= 0 ? sl[as].sx : sl[as].x, sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
             gconf_load();
-            /* bottom-edge back: its own switch, and off while an excluded app (WeRead: swipe-up = toolbar) is in front */
-            int eb = EDGE_BACK && G_EDGE_BACK && active == 1 && sy > H - EDGE && !back_excluded();
+            /* bottom-edge swipe-up: in thirds mode (left/middle/right), G_BACK_EXCLUDE only excludes the 'back' third
+               so middle swipe-up (home / exit to launcher) always works even inside WeRead! */
+            int excl = back_excluded();
+            int eb = EDGE_BACK && G_EDGE_BACK && active == 1 && sy > H - EDGE;
+            if (eb && excl && !(gest && G_EDGE_THIRDS)) eb = 0;
             long long now = now_ms();
             /* keep the Kindle from sleeping while the screen is being used; defer fork/exec until lift so touch-down has 0 delay */
             if (now - last_poke > 20000) { last_poke = now; poke_due = 1; }
@@ -1101,7 +1104,8 @@ static void handle_frame(struct input_event *fr, int n)
             eb_third = -1;
             if (eb && gest && G_EDGE_THIRDS) {
                 int t = sx < W / 3 ? 0 : sx >= W - W / 3 ? 2 : 1;
-                if (eb_none(t) && eb_none(3)) eb = 0;   /* nothing bound here: an ordinary touch for Android */
+                if (excl && !strcmp(G_EB[t], "back")) eb = 0;
+                else if (eb_none(t) && eb_none(3)) eb = 0;   /* nothing bound here: an ordinary touch for Android */
                 else eb_third = t;
             }
             if (active >= 2 && !two_any()) {    /* every two-finger gesture off: Android gets them (pinch) */
@@ -1866,6 +1870,11 @@ int main(int argc, char **argv)
         if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) hw_slot = cur_slot = ai.value;
     }
     if (EDGE_TOP < 0) EDGE_TOP = EDGE;
+    /* Scale edge strip proportionally on tall high-res panels (e.g. KS3 / KSC 1986x2648) so bottom/top gestures remain easy to hit */
+    if (H > 1800 && EDGE > 0 && EDGE < 160) {
+        EDGE = EDGE * H / 1696;
+        if (EDGE_TOP > 0 && EDGE_TOP < 160) EDGE_TOP = EDGE_TOP * H / 1696;
+    }
     EDGE_BASE = EDGE; EDGE_TOP_BASE = EDGE_TOP; EDGE_SWIPE_BASE = EDGE_SWIPE;
     int ifd = -1;
     if (INJECT) { mkfifo(INJECT, 0600); ifd = open(INJECT, O_RDWR | O_NONBLOCK | O_CLOEXEC); }

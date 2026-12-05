@@ -165,9 +165,9 @@ zram_algo_lz4() {
     _za_f=${1:-/sys/block/zram0}/comp_algorithm
     [ -w "$_za_f" ] || return 0
     if lowmem_ram 2>/dev/null; then
-        _za_list="zstd lz4 lzo"
+        _za_list="zstd lz4 lzo-rle lzo"
     else
-        _za_list="lz4 zstd lzo"
+        _za_list="lz4 zstd lzo-rle lzo"
     fi
     for _za_a in $_za_list; do
         if grep -qw "$_za_a" "$_za_f" 2>/dev/null; then
@@ -257,6 +257,8 @@ zram_on() {
     tune_apply
     lmk_kernel_tune
     ksm_on
+    cpu_boost_unwedge
+    ktch_boost_sync
     Z=/sys/block/zram0
     if [ -e $Z/disksize ] && [ "${ZRAM_MB:-0}" -gt 0 ]; then
         # 3.0 内核（zram 是我们加载的模块，Kindle 自己没开）：按内存定大小，压缩后满载约占三分之一
@@ -302,6 +304,7 @@ zram_restore() {
     _had_pc=0; [ -f $W/vm.page-cluster.orig ] && _had_pc=1
     vm_tune_restore
     ksm_restore
+    ktch_boost_restore
     swapfile_off
     [ -f $W/zram.state ] || return 0
     read sw pc < $W/zram.state
@@ -333,6 +336,58 @@ cpu_gov_restore() {
     done
     rm -f $W/cpu_gov.state
     t "cpu_gov restored -> $prev"
+}
+
+SYS_BOOST_NODE=${SYS_BOOST_NODE:-/sys/power/lab126_system_boost}
+KTCH_DIR=${KTCH_DIR:-/proc/ktch}
+# Release stuck lab126_system_boost refcnt after boot/wake (e.g. KT7 upstart leaves refcnt=1 pinning 2 GHz / VCORE 0.8V).
+cpu_boost_unwedge() {
+    [ -w "$SYS_BOOST_NODE" ] || return 0
+    _cb_i=0; _cb_cleared=0; _cb_first=; _cb_prev=
+    while [ "$_cb_i" -lt 4 ]; do
+        _cb_v=
+        read -r _cb_v < "$SYS_BOOST_NODE" 2>/dev/null || break
+        case "$_cb_v" in *"= 0"|0|'') break ;; esac
+        [ "$_cb_v" != "$_cb_prev" ] || break
+        [ -n "$_cb_first" ] || _cb_first=$_cb_v
+        _cb_prev=$_cb_v
+        printf 'disable\n' > "$SYS_BOOST_NODE" 2>/dev/null || break
+        _cb_cleared=1
+        _cb_i=$((_cb_i + 1))
+    done
+    if [ "$_cb_cleared" = 1 ]; then
+        _cb_end=; read -r _cb_end < "$SYS_BOOST_NODE" 2>/dev/null || true
+        t "cpu: cleared stuck lab126_system_boost (${_cb_first} -> ${_cb_end:-0})"
+    fi
+    return 0
+}
+# Sync MT8113 kernel touch-boost (/proc/ktch/tb_enable) when BOOST_MS=0 or veradroid-input --cpufreq owns boost.
+ktch_boost_sync() {
+    [ -w "$KTCH_DIR/tb_enable" ] || return 0
+    _kb_want_off=0
+    if [ "${BOOST_MS:-150}" = 0 ]; then
+        _kb_want_off=1
+    elif type input_cpufreq_arg >/dev/null 2>&1 && [ -n "$(input_cpufreq_arg 2>/dev/null)" ]; then
+        _kb_want_off=1
+    elif [ -n "${KTCH_CPUPOLICY:-}" ] && [ -w "$KTCH_CPUPOLICY/scaling_min_freq" ]; then
+        _kb_want_off=1
+    fi
+    if [ "$_kb_want_off" = 1 ]; then
+        _kb_cur=; read -r _kb_cur < "$KTCH_DIR/tb_enable" 2>/dev/null || return 0
+        [ -f "$W/ktch_tb.orig" ] || printf '%s\n' "$_kb_cur" > "$W/ktch_tb.orig" 2>/dev/null || true
+        if [ "$_kb_cur" != 0 ] && printf '0\n' > "$KTCH_DIR/tb_enable" 2>/dev/null; then
+            t "cpu: ktch tb_enable -> 0 (was $_kb_cur, BOOST_MS=${BOOST_MS:-150})"
+        fi
+    else
+        ktch_boost_restore
+    fi
+    return 0
+}
+ktch_boost_restore() {
+    [ -f "$W/ktch_tb.orig" ] || return 0
+    [ -w "$KTCH_DIR/tb_enable" ] && cat "$W/ktch_tb.orig" > "$KTCH_DIR/tb_enable" 2>/dev/null || true
+    rm -f "$W/ktch_tb.orig"
+    return 0
 }
 
 # 存储预读：Kindle 把 eMMC 和 loop 设备的 read_ahead_kb 设成 4（每次缺页只读一页）。Android 的应用是几十到一百多 MB 的

@@ -225,6 +225,8 @@ sleep_apply_body() {
         if [ -f $W/saver_frozen ]; then t "screensaver on, android frozen"; sleep_plog "saver on (frozen)"; else t "screensaver on, android left running"; sleep_plog "saver on (running)"; fi ;;
     active)
         type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true
+        type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge 2>/dev/null || true
+        type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync 2>/dev/null || true
         echo active > $W/sleep.cur
         if [ "$cur" != saver ] && [ ! -f $W/saver_frozen ] && [ ! -f $W/saver_nofreeze ] && [ ! -f $X/ctl/sleep ] && [ "$(freezer_state)" = THAWED ]; then
             return 0
@@ -318,8 +320,30 @@ sleep_reconcile() {
 # 正常休眠态（readyToSuspend / suspending / suspended / sleeping）一律视为正常屏保，绝不误唤醒。
 # 开机以来的秒数 -> $sw_n（读 /proc/uptime，不 fork）
 sw_now() { sw_n=; read -r sw_n _ < /proc/uptime 2>/dev/null; sw_n=${sw_n%%.*}; case "$sw_n" in ''|*[!0-9]*) sw_n=$(date +%s) ;; esac; }
+# Issue #55: read monotonic uptime + wall clock + CPU active jiffies to detect S3 suspend boundaries across lipc timeouts.
+sleep_cpu_tick() {
+    _sc_t=; _sc_u=; _sc_c=
+    if [ -r "${SLEEP_NOW_FILE:-}" ]; then read -r _sc_t < "$SLEEP_NOW_FILE" 2>/dev/null
+    else _sc_t=$(date +%s 2>/dev/null); fi
+    case "$_sc_t" in ''|*[!0-9]*) _sc_t=0 ;; esac
+    if [ -r "${SLEEP_UPTIME:-/proc/uptime}" ]; then
+        read -r _sc_u _ < "${SLEEP_UPTIME:-/proc/uptime}" 2>/dev/null
+        _sc_u=${_sc_u%%.*}
+    fi
+    case "$_sc_u" in ''|*[!0-9]*) _sc_u=$_sc_t ;; esac
+    if [ -r "${SLEEP_STAT:-/proc/stat}" ]; then
+        while read -r _sc_l _sc_cu _sc_cn _sc_cs _sc_rest; do
+            case "$_sc_l" in
+                cpu)
+                    case "$_sc_cu$_sc_cn$_sc_cs" in ''|*[!0-9]*) ;; *) _sc_c=$((_sc_cu + _sc_cn + _sc_cs)) ;; esac
+                    break ;;
+            esac
+        done < "${SLEEP_STAT:-/proc/stat}"
+    fi
+}
 sleep_poll_saver() {
     sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0
+    sp_to_t=; sp_to_u=; sp_to_c=
     while kill -0 "$me" 2>/dev/null && [ -f $W/sleep.pid ]; do
         sp_c=; read -r sp_c < $W/sleep.cur 2>/dev/null
         [ "$sp_c" = saver ] || [ -f $W/saver_frozen ] || return 0
@@ -328,20 +352,36 @@ sleep_poll_saver() {
         sp_raw=$(sleep_raw_state)
         case "$sp_raw" in
         active|charging)
-            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
+            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_to_t=; rm -f $W/sleep.powerd_stuck
             sleep_apply active
             return 0 ;;
         screenSaver|screenSaverOn|readyToSuspend|suspending|suspended|sleeping)
-            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck ;;
+            sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_to_t=; rm -f $W/sleep.powerd_stuck ;;
         __TIMEOUT__)
-            # 屏保中 lipc-get-prop 超时不直接视为唤醒；连续 >=2 次超时时额外探测 isScreenSaver，确认已离屏保（0）才触发唤醒
+            # 屏保中 lipc-get-prop 超时不直接视为唤醒；若期间进过深度休眠或 CPU 几乎未动（RTC 瞬时唤醒，GitHub #55）不连续计数
             sp_to_n=$((sp_to_n + 1)); sp_unk_n=0
+            sleep_cpu_tick
+            if [ -z "$sp_to_t" ]; then
+                sp_to_t=$_sc_t; sp_to_u=$_sc_u; sp_to_c=$_sc_c
+            else
+                sp_wdt=$((_sc_t - sp_to_t)); sp_udt=$((_sc_u - sp_to_u))
+                sp_to_t=$_sc_t; sp_to_u=$_sc_u
+                if [ "$((sp_wdt - sp_udt))" -ge 3 ] 2>/dev/null; then
+                    sp_to_n=1; sp_to_c=$_sc_c
+                    continue
+                fi
+                if [ "$sp_to_n" -ge 2 ] && [ "$sp_to_n" -lt 4 ] && [ "$sp_wdt" -ge 3 ] && [ -n "$_sc_c" ] && [ -n "$sp_to_c" ] && [ "$((_sc_c - sp_to_c))" -lt 10 ]; then
+                    sp_to_c=$_sc_c
+                    continue
+                fi
+                sp_to_c=$_sc_c
+            fi
             if [ "$sp_to_n" -ge 2 ]; then
                 sp_ss=$(vd_timeout 5 lipc-get-prop com.lab126.powerd isScreenSaver 2>/dev/null | tr -d ' \r\n')
                 if [ "$sp_ss" = 0 ]; then
                     t "sleep: lipc-get-prop timed out (${sp_to_n}x) but isScreenSaver=0; waking"
                     sleep_plog "lipc timeout (${sp_to_n}x) + isScreenSaver=0 -> wake"
-                    sp_stuck_t0=; sp_to_n=0; rm -f $W/sleep.powerd_stuck
+                    sp_stuck_t0=; sp_to_n=0; sp_to_t=; rm -f $W/sleep.powerd_stuck
                     sleep_apply active
                     return 0
                 fi
@@ -351,7 +391,7 @@ sleep_poll_saver() {
                 fi
             fi ;;
         *)
-            sp_unk_n=$((sp_unk_n + 1)); sp_to_n=0
+            sp_unk_n=$((sp_unk_n + 1)); sp_to_n=0; sp_to_t=
             sp_ss=$(vd_timeout 5 lipc-get-prop com.lab126.powerd isScreenSaver 2>/dev/null | tr -d ' \r\n')
             if [ "$sp_ss" = 0 ]; then
                 t "sleep: unrecognized powerd state '${sp_raw:-empty}' but isScreenSaver=0; waking"

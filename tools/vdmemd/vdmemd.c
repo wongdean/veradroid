@@ -1070,10 +1070,18 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
 
         DIR *pd = opendir(g_proc_root);
         if (pd) {
+            int pd_fd = dirfd(pd);
+            int use_stat_uid = (pd_fd >= 0 && strcmp(g_proc_root, "/proc") == 0);
             struct dirent *de;
             while ((de = readdir(pd)) != NULL) {
                 if (!isdigit((unsigned char)de->d_name[0]))
                     continue;
+                /* Fast-skip host/kernel/system PIDs without opening /proc/<pid>/status + ns/pid on real /proc */
+                if (use_stat_uid) {
+                    struct stat st;
+                    if (fstatat(pd_fd, de->d_name, &st, 0) != 0 || st.st_uid < 10000)
+                        continue;
+                }
                 pid_t pid = (pid_t)strtol(de->d_name, NULL, 10);
                 if (pid <= 1 || pid == getpid())
                     continue;
@@ -1398,7 +1406,9 @@ int main(int argc, char **argv)
                 ? (now - g_last_tick_touch_ms)
                 : (now - g_start_ms);
             if (total_mb > 640) {
-                if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 2000)
+                if (!g_last_tick_pending_bg && idle_ms >= 15000 && sleep_ms < 4000)
+                    sleep_ms = 4000;
+                else if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 2000)
                     sleep_ms = 2000;
                 else if (idle_ms >= 3000 && sleep_ms < 1000)
                     sleep_ms = 1000;

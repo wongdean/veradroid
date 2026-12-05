@@ -132,6 +132,60 @@ for S in host/legacy/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh host/pw6/boot/
         rm -f "$T/ss.val"
     )
     [ -f "$T/to.fail" ] && { cat "$T/to.fail"; fail=1; rm -f "$T/to.fail"; }
+
+    # ---- 2d. GitHub #55: suspend gap / quiescent CPU skips spurious isScreenSaver probe ----
+    (
+        W=$T/w_s55; X=$T/x_s55; VD=$T/vd_s55; SYS=$T/sys_s55; LOG=$T/log_s55
+        rm -rf "$W" "$X" "$T/s55.applied" "$T/s55.ss" "$T/s55.n" "$T/s55_bin"
+        mkdir -p "$W" "$X/ctl" "$VD" "$SYS" "$T/s55_bin"
+        export W X VD SYS LOG
+        echo 100 > "$T/s55.wt"; echo "100.00 0" > "$T/s55.up"
+        printf 'cpu  1000 0 500 50000 0 0 0 0 0 0\n' > "$T/s55.stat"
+        : > "$T/s55.ss"; echo 0 > "$T/s55.ss.calls"; echo 0 > "$T/s55.n"
+        cat > "$T/s55_bin/lipc-get-prop" <<EOF
+#!/bin/sh
+case "\$*" in *isScreenSaver*) c=\$(cat "$T/s55.ss.calls"); echo \$((c + 1)) > "$T/s55.ss.calls"; echo 1; exit 0 ;; esac
+echo __TIMEOUT__
+EOF
+        chmod +x "$T/s55_bin/lipc-get-prop"
+        PATH="$T/s55_bin:$PATH"
+        t() { echo "$*" >> "$T/s55.log"; }; sleep_plog() { :; }; alive() { return 0; }; freezer_state() { echo THAWED; }; kindle_ui_mode() { echo stop; }
+        . "$S"
+        sleep_apply() { echo "$1" >> "$T/s55.applied"; echo "$1" > "$W/sleep.cur"; [ "$1" = active ] && rm -f "$W/saver_frozen"; }
+        SLEEP_STAT="$T/s55.stat"; SLEEP_UPTIME="$T/s55.up"; SLEEP_NOW_FILE="$T/s55.wt"
+        SLEEP_POLL_FAST_N=0; SLEEP_POLL_SAVER_S=0
+        sleep() { :; }
+        sleep_raw_state() {
+            n=$(cat "$T/s55.n"); n=$((n + 1)); echo "$n" > "$T/s55.n"
+            # Each poll advances wall clock by 300s (S3 suspend) while uptime advances only 1s & CPU only 2 jiffies
+            echo $((100 + n * 300)) > "$T/s55.wt"
+            echo "$((100 + n)).00 0" > "$T/s55.up"
+            printf 'cpu  %d 0 500 50000 0 0 0 0 0 0\n' $((1000 + n * 2)) > "$T/s55.stat"
+            [ "$n" -ge 4 ] && rm -f "$W/sleep.pid"
+            echo __TIMEOUT__
+        }
+        me=$$
+        echo $$ > "$W/sleep.pid"; echo saver > "$W/sleep.cur"; : > "$W/saver_frozen"
+        sleep_poll_saver
+        [ ! -s "$T/s55.applied" ] || echo "FAIL $S: suspend-gap timeouts woke active" > "$T/s55.fail"
+        [ "$(cat "$T/s55.ss.calls")" = 0 ] || echo "FAIL $S: suspend-gap timeouts still called isScreenSaver ($(cat "$T/s55.ss.calls")x)" > "$T/s55.fail"
+        # Quiescent awake blip (<10 jiffies over >=3s wall with no suspend gap) defers 2x probe
+        echo 0 > "$T/s55.n"; echo 0 > "$T/s55.ss.calls"
+        echo 100 > "$T/s55.wt"; echo "100.00 0" > "$T/s55.up"
+        printf 'cpu  1000 0 500 50000 0 0 0 0 0 0\n' > "$T/s55.stat"
+        sleep_raw_state() {
+            n=$(cat "$T/s55.n"); n=$((n + 1)); echo "$n" > "$T/s55.n"
+            echo $((100 + n * 5)) > "$T/s55.wt"
+            echo "$((100 + n * 5)).00 0" > "$T/s55.up"
+            printf 'cpu  %d 0 500 50000 0 0 0 0 0 0\n' $((1000 + n * 3)) > "$T/s55.stat"
+            [ "$n" -ge 3 ] && rm -f "$W/sleep.pid"
+            echo __TIMEOUT__
+        }
+        echo $$ > "$W/sleep.pid"; echo saver > "$W/sleep.cur"; : > "$W/saver_frozen"
+        sleep_poll_saver
+        [ "$(cat "$T/s55.ss.calls")" = 0 ] || echo "FAIL $S: quiescent 2x/3x timeout probed isScreenSaver ($(cat "$T/s55.ss.calls")x)" > "$T/s55.fail"
+    )
+    [ -f "$T/s55.fail" ] && { cat "$T/s55.fail"; fail=1; rm -f "$T/s55.fail"; }
 done
 
 # ---- 3. legacy: test bookkeeping detached ----

@@ -26,9 +26,9 @@ for h in pw6 k49; do
         r=$(run $h $g "$FQ")
         [ "${r%% |*}" = "$base" ] || fail "$h: global $g leaks into an app with its own level: [${r%% |*}] want [$base]"
     done
-    r=$(run $h 3 "$FQ"); case "$r" in *"GS=3 GSET=100"*) ;; *) fail "$h: published global for level 3 not expanded ($r)" ;; esac
+    r=$(run $h 3 "$FQ"); case "$r" in *"GS=3 GSET=50"*) ;; *) fail "$h: published global for level 3 not expanded ($r)" ;; esac
     # an app without its own level still follows the expanded global level
-    r=$(run $h 3 'KFB_FLASH=6\n'); case "$r" in *"KFB_SETTLE=100"*) ;; *) fail "$h: app without a level does not inherit global 3 ($r)" ;; esac
+    r=$(run $h 3 'KFB_FLASH=6\n'); case "$r" in *"KFB_SETTLE=50"*) ;; *) fail "$h: app without a level does not inherit global 3 ($r)" ;; esac
 done
 sh -n host/legacy/boot/lib/settings.sh || fail "syntax legacy settings.sh"
 grep -q 'for k in $SMOOTH_KEYS; do eval "$k=\\$RAW_$k"; done' host/legacy/boot/lib/settings.sh || fail "legacy settings_load does not restore raw values for an app level"
