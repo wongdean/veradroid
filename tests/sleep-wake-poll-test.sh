@@ -16,7 +16,8 @@ T=${TMPDIR:-/tmp}/vd-sleepwake.$$; mkdir -p "$T/bin"; trap 'kill $(cat "$T"/*.pi
 # ---- fake tools ----
 cat > "$T/bin/lipc-get-prop" <<EOF
 #!/bin/sh
-# lipc-get-prop -s com.lab126.powerd state
+# lipc-get-prop -s com.lab126.powerd state / isScreenSaver
+case "\$*" in *isScreenSaver*) cat "$T/ss.val" 2>/dev/null || echo 1; exit 0 ;; esac
 if [ -f "$T/hang.once" ]; then rm -f "$T/hang.once"; exec sleep 40; fi
 cat "$T/powerd.state" 2>/dev/null
 EOF
@@ -105,23 +106,30 @@ for S in host/legacy/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh host/pw6/boot/
     )
     [ -f "$T/rts.fail" ] && { cat "$T/rts.fail"; fail=1; rm -f "$T/rts.fail"; }
 
-    # ---- 2c. 3 consecutive __TIMEOUT__ must recover ----
+    # ---- 2c. __TIMEOUT__ stays in saver unless isScreenSaver=0 ----
     (
         W=$T/w_to; X=$T/x_to; VD=$T/vd_to; SYS=$T/sys_to; LOG=$T/log_to
         rm -rf "$W" "$X" "$T/to.applied"; mkdir -p "$W" "$X/ctl" "$VD" "$SYS"
         export W X VD SYS LOG
         t() { :; }; sleep_plog() { :; }; alive() { return 0; }; freezer_state() { echo THAWED; }; kindle_ui_mode() { echo stop; }
+        echo 1 > "$T/ss.val"
         . "$S"
         sleep_apply() { echo "$1" >> "$T/to.applied"; echo "$1" > "$W/sleep.cur"; [ "$1" = active ] && rm -f "$W/saver_frozen"; }
         sleep_raw_state() { echo __TIMEOUT__; }
-        sleep() { :; }
+        sleep() { usleep 50000; }
         me=$$
         echo $$ > "$W/sleep.pid"
         echo saver > "$W/sleep.cur"
         : > "$W/saver_frozen"
+        ( usleep 400000; rm -f "$W/sleep.pid" ) &
         sleep_poll_saver
-        grep -qx active "$T/to.applied" 2>/dev/null || echo "FAIL $S: 3x __TIMEOUT__ did not recover active" > "$T/to.fail"
-        [ -f "$W/sleep.powerd_stuck" ] || echo "FAIL $S: 3x __TIMEOUT__ did not set powerd_stuck" > "$T/to.fail"
+        [ ! -s "$T/to.applied" ] || echo "FAIL $S: __TIMEOUT__ with isScreenSaver=1 falsely woke" > "$T/to.fail"
+        echo 0 > "$T/ss.val"
+        : > "$T/to.applied"
+        echo $$ > "$W/sleep.pid"
+        sleep_poll_saver
+        grep -qx active "$T/to.applied" 2>/dev/null || echo "FAIL $S: 2x __TIMEOUT__ + isScreenSaver=0 did not wake active" > "$T/to.fail"
+        rm -f "$T/ss.val"
     )
     [ -f "$T/to.fail" ] && { cat "$T/to.fail"; fail=1; rm -f "$T/to.fail"; }
 done
