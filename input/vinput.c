@@ -690,6 +690,12 @@ static void epd_dir(int dir)
     snprintf(b, sizeof(b), "DIR %d\n", dir);
     epd_cmd(b);
 }
+static void emit_tap_dir(int sx, int dx, int dy)
+{
+    if (abs(dx) <= 80 && abs(dy) <= 80) epd_dir(sx < W / 3 ? 3 : 2);
+    else if (abs(dx) >= abs(dy)) epd_dir(dx < 0 ? 2 : 3);
+    else epd_dir(dy < 0 ? 1 : 0);
+}
 
 /* ---- touch boost (see the header) ---- */
 static long long boost_until = 0;          /* 0 = not boosted (or finger still down) */
@@ -1045,6 +1051,7 @@ static void handle_frame(struct input_event *fr, int n)
         }
     }
     int active = count_active();
+    int lifted_all = (!active && prev_any);
     (void)down_edge;
     if (active && !prev_any) {        /* first finger down: boost before anything else (the gconf may switch it off) */
         idle_thaw();                  /* the container first: the frame below goes to its input reader */
@@ -1052,7 +1059,7 @@ static void handle_frame(struct input_event *fr, int n)
         boost_begin();
         boost_until = 0;              /* held while a finger is down */
         scroll_sent = 0;
-    } else if (!active && prev_any) {
+    } else if (lifted_all) {
         if (boost_on) boost_until = now_ms() + BOOST_MS;
         epd_cmd("TOUCH\n");          /* an input event: the bridge counts only page turns that follow one (FLIPINPUT) */
     }
@@ -1110,6 +1117,8 @@ static void handle_frame(struct input_event *fr, int n)
             } else md = PENDING;
             (void)sx;
         } else {
+            if (lifted_all && sl[cur_slot].sx >= 0 && now_ms() - sl[cur_slot].t0 < 800)
+                emit_tap_dir(sl[cur_slot].sx, sl[cur_slot].x - sl[cur_slot].sx, sl[cur_slot].y - sl[cur_slot].sy);
             for (int i = 0; i < n; i++) forward(&fr[i]);
         }
         break;
@@ -1122,6 +1131,8 @@ static void handle_frame(struct input_event *fr, int n)
             md = TWO; two_t0 = now_ms();
             two_begin();
         } else if (active == 0) {
+            if (sl[cur_slot].sx >= 0 && now_ms() - t_down < 800)
+                emit_tap_dir(sl[cur_slot].sx, sl[cur_slot].x - sl[cur_slot].sx, sl[cur_slot].y - sl[cur_slot].sy);
             for (int i = 0; i < n && nheld < MAXEV; i++) held[nheld++] = fr[i];
             flush_held(); md = IDLE;
         } else if (now_ms() - t_down >= WINDOW_MS || pending_moved()) {
@@ -1139,13 +1150,9 @@ static void handle_frame(struct input_event *fr, int n)
         }
         if (active == 0) {
             /* remember the gesture direction for the next page change: horizontal swipe -> left/right,
-               vertical swipe -> up/down, short tap -> which half of the screen */
+               vertical swipe -> up/down, short tap -> left 1/3 prev (right), right 2/3 next (left) */
             if (!corner_fired && sl[cur_slot].sx >= 0 && now_ms() - t_down < 800) {
-                int dx = sl[cur_slot].x - sl[cur_slot].sx;
-                int dy = sl[cur_slot].y - sl[cur_slot].sy;
-                if (abs(dy) > 80 && abs(dy) > abs(dx) * 2) epd_dir(dy < 0 ? 1 : 0);
-                else if (abs(dx) > 80 && abs(dx) > abs(dy)) epd_dir(dx < 0 ? 2 : 3);
-                else epd_dir(sl[cur_slot].sx > W / 2 ? 2 : 3);
+                emit_tap_dir(sl[cur_slot].sx, sl[cur_slot].x - sl[cur_slot].sx, sl[cur_slot].y - sl[cur_slot].sy);
             }
             md = IDLE;
             break;
@@ -1663,6 +1670,7 @@ static void tap_read(void)
             touch_ts_bump();
             idle_thaw();
             epd_cmd("TOUCH\n");
+            epd_dir((G_TAP_KEY == KEY_VOLUMEUP || G_TAP_KEY == KEY_PAGEUP) ? 3 : 2);
             key_tap(G_TAP_KEY);
             { long long now = now_ms(); if (now - last_poke > 20000) { last_poke = now; action("poke", NULL); } }
             continue;
@@ -1745,6 +1753,7 @@ static void ptkeys_read(void)
             touch_ts_bump();
             idle_thaw();
             epd_cmd("TOUCH\n");
+            epd_dir(dir_dn ? 2 : 3);
             key_tap(out_code);
             if (now - last_poke > 20000) { last_poke = now; action("poke", NULL); }
             continue;

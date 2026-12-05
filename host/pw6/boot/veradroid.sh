@@ -371,6 +371,73 @@ if hostns; then
 fi
 # 时区跟 Kindle 一致：init 开机时从 /data/property/persist.sys.timezone 读。按 Kindle 时区文件里的规则找真实的时区名
 # （夏令时、+05:30 这类非整点都对），找不到才按当前偏移（tz.sh）
+# WeRead >60 MB auto cache guard: prune only image/http/okhttp/glide/fresco cache dirs down to <40 MB on start.
+# NEVER touches databases, shared_prefs, books, or login credentials.
+weread_cache_guard() {
+    _wcg_base="$SYS/data/data/com.tencent.weread.eink"
+    [ -d "$_wcg_base" ] && [ ! -L "$_wcg_base" ] || return 0
+    _wcg_dirs=""
+    for _wcg_d in \
+        "$_wcg_base/cache/image_manager_disk_cache" \
+        "$_wcg_base/cache/image_cache" \
+        "$_wcg_base/cache/okhttp" \
+        "$_wcg_base/cache/http" \
+        "$_wcg_base/cache/http_cache" \
+        "$_wcg_base/cache/glide" \
+        "$_wcg_base/cache/fresco" \
+        "$_wcg_base/cache/image" \
+        "$_wcg_base/files/image_cache" \
+        "$_wcg_base/files/glide" \
+        "$_wcg_base/files/fresco" \
+        "$_wcg_base/files/okhttp" \
+        "$_wcg_base/files/http_cache"; do
+        [ -d "$_wcg_d" ] && [ ! -L "$_wcg_d" ] && _wcg_dirs="$_wcg_dirs $_wcg_d"
+    done
+    if [ -d "$_wcg_base/cache" ] && [ ! -L "$_wcg_base/cache" ]; then
+        for _wcg_d in "$_wcg_base/cache"/*; do
+            [ -d "$_wcg_d" ] && [ ! -L "$_wcg_d" ] || continue
+            _wcg_bn=${_wcg_d##*/}
+            case "$_wcg_bn" in
+                *image*|*Image*|*http*|*Http*|*okhttp*|*OkHttp*|*glide*|*Glide*|*fresco*|*Fresco*)
+                    case " $_wcg_dirs " in *" $_wcg_d "*) ;; *) _wcg_dirs="$_wcg_dirs $_wcg_d" ;; esac ;;
+            esac
+        done
+    fi
+    [ -n "$_wcg_dirs" ] || return 0
+    _wcg_kb=0
+    for _wcg_d in $_wcg_dirs; do
+        _wcg_k=$(du -sk "$_wcg_d" 2>/dev/null | awk '{print $1}')
+        case "$_wcg_k" in ''|*[!0-9]*) _wcg_k=0 ;; esac
+        _wcg_kb=$((_wcg_kb + _wcg_k))
+    done
+    [ "$_wcg_kb" -gt 61440 ] || return 0
+    _wcg_target=40960
+    _wcg_before=$_wcg_kb
+    _wcg_rm=0
+    _wcg_list="$W/weread_cache_guard.lst"
+    : > "$_wcg_list"
+    for _wcg_d in $_wcg_dirs; do
+        find "$_wcg_d" -type f 2>/dev/null | while IFS= read -r _wcg_f; do
+            _wcg_st=$(stat -c '%Y %s' "$_wcg_f" 2>/dev/null) || continue
+            printf '%s %s\n' "$_wcg_st" "$_wcg_f"
+        done
+    done | sort -n > "$_wcg_list"
+    while IFS= read -r _wcg_line; do
+        [ "$_wcg_kb" -le "$_wcg_target" ] && break
+        _wcg_rest=${_wcg_line#* }
+        _wcg_sz=${_wcg_rest%% *}
+        _wcg_f=${_wcg_rest#* }
+        [ -f "$_wcg_f" ] && [ ! -L "$_wcg_f" ] || continue
+        if rm -f "$_wcg_f" 2>/dev/null; then
+            case "$_wcg_sz" in ''|*[!0-9]*) _wcg_sz=0 ;; esac
+            _wcg_kb=$((_wcg_kb - (_wcg_sz + 1023) / 1024))
+            _wcg_rm=$((_wcg_rm + 1))
+        fi
+    done < "$_wcg_list"
+    rm -f "$_wcg_list"
+    t "[weread-cache-guard] pruned $_wcg_rm cache files (${_wcg_before}KB -> ${_wcg_kb}KB)"
+    return 0
+}
 tz_prepare
 zram_on
 slim_apply
@@ -378,6 +445,7 @@ su_hide
 props_apply
 readahead_on
 loopdio_on
+weread_cache_guard
 net_setup
 netd_hostnet_fix   # chroot：换上不会在 wlan0 断开时卡死的 netd（network.sh）
 boot_mark_setup

@@ -541,8 +541,9 @@ RDME
     type appslim_all >/dev/null 2>&1 && ! ab_stopping && ( appslim_all boot ) </dev/null >>$LOG 2>&1 &
 }
 
-# WeRead tmpfs xlog zero-eMMC-write: mount a tiny 8m tmpfs on files/xlog so WeRead's
-# continuous xlog writes stay in RAM and never stall slow Kindle eMMC.
+# WeRead 6-dir tmpfs zero-eMMC-write: mount tiny tmpfs on files/{xlog:8m,tlog:2m,bugly:2m,beacon:2m,mars:2m}
+# and code_cache:2m (only on existing non-symlink dirs, matching WeRead uid/gid) so WeRead's continuous
+# telemetry/log/JIT-cache writes stay in RAM and never stall slow Kindle eMMC.
 weread_xlog_tmpfs() {
     _wx_host="$SYS/data/data/com.tencent.weread.eink"
     [ -d "$_wx_host" ] && [ ! -L "$_wx_host" ] || return 0
@@ -554,45 +555,44 @@ weread_xlog_tmpfs() {
             case "$_wx_u$_wx_g" in *[!0-9]*) return 0 ;; esac ;;
         *) return 0 ;;
     esac
-    [ -L "$_wx_host/files" ] && return 0
-    if [ ! -d "$_wx_host/files" ]; then
-        mkdir -p "$_wx_host/files" 2>/dev/null || return 0
-        chown "$_wx_u:$_wx_g" "$_wx_host/files" 2>/dev/null || true
-        chmod 0700 "$_wx_host/files" 2>/dev/null || true
-    fi
-    [ -L "$_wx_host/files/xlog" ] && return 0
-    _wx_xlog="$_wx_host/files/xlog"
-    if [ ! -d "$_wx_xlog" ]; then
-        mkdir -p "$_wx_xlog" 2>/dev/null || return 0
-        chown "$_wx_u:$_wx_g" "$_wx_xlog" 2>/dev/null || true
-        chmod 0700 "$_wx_xlog" 2>/dev/null || true
-    fi
-    _wx_mp=/data/data/com.tencent.weread.eink/files/xlog
     _wx_p=$(cat "$W/pid" 2>/dev/null)
+    _wx_ns=0
     if [ -n "$_wx_p" ] && kill -0 "$_wx_p" 2>/dev/null && [ -e "/proc/$_wx_p/ns/mnt" ] &&
        [ "$(readlink /proc/1/ns/mnt 2>/dev/null)" != "$(readlink /proc/$_wx_p/ns/mnt 2>/dev/null)" ]; then
-        if [ -r "/proc/$_wx_p/mounts" ] && grep -q " $_wx_mp tmpfs " "/proc/$_wx_p/mounts" 2>/dev/null; then
-            return 0
-        fi
-        if command -v nsenter >/dev/null 2>&1 &&
-           nsenter -t "$_wx_p" -m -r -w -- /system/bin/mount -t tmpfs -o "size=8m,mode=0700,uid=$_wx_u,gid=$_wx_g" tmpfs "$_wx_mp" >/dev/null 2>&1; then
-            t "[weread-xlog] mounted 8m tmpfs on $_wx_mp (nsenter, uid=$_wx_u,gid=$_wx_g)"
-            return 0
-        fi
-        if adb_sh "mount -t tmpfs -o size=8m,mode=0700,uid=$_wx_u,gid=$_wx_g tmpfs $_wx_mp" >/dev/null 2>&1; then
-            t "[weread-xlog] mounted 8m tmpfs on $_wx_mp (adb_sh, uid=$_wx_u,gid=$_wx_g)"
-            return 0
-        fi
-        t "[weread-xlog] container-ns tmpfs mount failed on $_wx_mp, falling back to host mount"
+        _wx_ns=1
     fi
-    if grep -q " $_wx_xlog " /proc/mounts 2>/dev/null; then
-        return 0
-    fi
-    if mount -t tmpfs -o "size=8m,mode=0700,uid=$_wx_u,gid=$_wx_g" tmpfs "$_wx_xlog" >/dev/null 2>&1; then
-        t "[weread-xlog] mounted 8m tmpfs on $_wx_xlog (uid=$_wx_u,gid=$_wx_g)"
-    else
-        t "[weread-xlog] tmpfs mount skipped/failed on $_wx_xlog"
-    fi
+    _wx_cnt=0
+    for _wx_spec in files/xlog:8m files/tlog:2m files/bugly:2m files/beacon:2m files/mars:2m code_cache:2m; do
+        _wx_rel=${_wx_spec%%:*}
+        _wx_sz=${_wx_spec#*:}
+        case "$_wx_rel" in
+            files/*) [ -L "$_wx_host/files" ] && continue ;;
+        esac
+        _wx_dir="$_wx_host/$_wx_rel"
+        [ -d "$_wx_dir" ] && [ ! -L "$_wx_dir" ] || continue
+        _wx_mp="/data/data/com.tencent.weread.eink/$_wx_rel"
+        if [ "$_wx_ns" = 1 ]; then
+            if [ -r "/proc/$_wx_p/mounts" ] && grep -q " $_wx_mp tmpfs " "/proc/$_wx_p/mounts" 2>/dev/null; then
+                continue
+            fi
+            if command -v nsenter >/dev/null 2>&1 &&
+               nsenter -t "$_wx_p" -m -r -w -- /system/bin/mount -t tmpfs -o "size=$_wx_sz,mode=0700,uid=$_wx_u,gid=$_wx_g" tmpfs "$_wx_mp" >/dev/null 2>&1; then
+                _wx_cnt=$((_wx_cnt + 1))
+                continue
+            fi
+            if adb_sh "mount -t tmpfs -o size=$_wx_sz,mode=0700,uid=$_wx_u,gid=$_wx_g tmpfs $_wx_mp" >/dev/null 2>&1; then
+                _wx_cnt=$((_wx_cnt + 1))
+                continue
+            fi
+        fi
+        if grep -q " $_wx_dir " /proc/mounts 2>/dev/null; then
+            continue
+        fi
+        if mount -t tmpfs -o "size=$_wx_sz,mode=0700,uid=$_wx_u,gid=$_wx_g" tmpfs "$_wx_dir" >/dev/null 2>&1; then
+            _wx_cnt=$((_wx_cnt + 1))
+        fi
+    done
+    [ "$_wx_cnt" -gt 0 ] && t "[weread-tmpfs] mounted $_wx_cnt dir(s) (uid=$_wx_u,gid=$_wx_g, ns=$_wx_ns)"
     return 0
 }
 

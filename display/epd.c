@@ -91,7 +91,7 @@
  *
  * Usage:
  *     veradroid-epd run  <shm> <fifo> <ctl> [--w 1272] [--h 1696] [--contrast 1.3] [--dither 3]
- *                        [--anim-mode 0..5] [--anim-dir 0..3] [--anim-steps 12] [--anim-min 60] [--swipe 0|1] [--rotate 0|90|180|270]
+ *                        [--anim-mode 0..6] [--anim-dir 0..3] [--anim-steps 12] [--anim-min 60] [--swipe 0|1] [--rotate 0|90|180|270]
  *                        [--vw <visible width>] [--pwrdown <ms>] [--skip-cfa 0|1] [--pace 0|1] [--clean <ms>]
  *                        [--lightf 0..3] [--darken 0|1]
  *
@@ -343,7 +343,7 @@ static int no_reagl = 0;      /* i.MX EPDC with a 4-bit waveform file: REAGL doe
                                  logs an error for every update (mxc_epdc_fb.c, "REAGL waveform update specified without valid
                                  REAGL waveform file"), so ask for GL16 directly */
 /* Kindle MTK 硬件滑动动画：整页变化时让控制器把新画面滑进来（和 Kindle 原生翻页同一套 P2SW/REAGL），而不是整屏闪一下。
-   anim_mode: 0 关，1 跟随 DIR/手势，2 左，3 右，4 上，5 下；变化面积超过 anim_min_pct% 才动画。 */
+   anim_mode: 0 关，1 跟随 DIR/手势，2 左，3 右，4 上，5 下，6 自动前后页（仅左右）；变化面积超过 anim_min_pct% 才动画。 */
 static int anim_mode = 0;      /* default off: synchronous full-frame refresh (no directional swipe ripple) */
 static int anim_dir = 2;       /* MTK_SWIPE_DIR_LEFT */
 static int anim_steps = 12;
@@ -554,6 +554,7 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
     case 3: dir = 3; break;   /* right */
     case 4: dir = 1; break;   /* up */
     case 5: dir = 0; break;   /* down */
+    case 6: dir = (anim_dir == 3) ? 3 : 2; break;   /* auto prev/next: horizontal only */
     default: break;           /* 1: follow DIR from the touch daemon */
     }
     dir = rot_dir(dir);
@@ -583,6 +584,7 @@ static int imx_swipe_draw(const uint8_t *gray_src, int x, int y, int w, int h, F
     case 3: dir = 3; break;   /* right */
     case 4: dir = 1; break;   /* up */
     case 5: dir = 0; break;   /* down */
+    case 6: dir = (anim_dir == 3) ? 3 : 2; break;   /* auto prev/next: horizontal only */
     default: break;           /* 1: follow DIR from the touch daemon */
     }
     dir = rot_dir(dir);
@@ -2173,14 +2175,16 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         big_streak = 0;
     }
     int burst_now = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && is_big && t_now - last_big_ms < flip_gap_ms && big_streak >= 2;
-    if ((pace || ((g_scroll || burst_now) && waiter_on)) && may_pace && mode != M_FULL) {
+    int fast_page = !g_scroll && !burst_now && mode == M_AUTO && turn_quiet_ms == 0 &&
+                    (t_now - last_input_ms < 800) && page_like(vbx0, vby0, vbx1, vby1, vrows);
+    if (!fast_page && (pace || ((g_scroll || burst_now) && waiter_on)) && may_pace && mode != M_FULL) {
         long ov = 0;
         for (int i = 0; i < nc; i++) ov += busy_overlap(cx0[i], cy0[i], cx1[i], cy1[i], t_now);
         if (ov * 2 >= total) return 2;
     }
     /* a small change: let the caller wait a moment for the frame that usually follows (prev_y8 is untouched, so the next
        call diffs against what is really on the panel) */
-    if (may_hold && hold_ms > 0 && mode == M_AUTO && !g_scroll && total < (long)W * H * hold_pct / 100) return 1;
+    if (!fast_page && may_hold && hold_ms > 0 && mode == M_AUTO && !g_scroll && total < (long)W * H * hold_pct / 100) return 1;
     /* 整页变化：交给 MTK 控制器做硬件滑动动画（和 Kindle 原生翻页同一套 P2SW/REAGL），
        而不是拆成几块硬刷。SWIPE 命令可以强制下一次整页变化动画。 */
     if (once_dir >= 0 && t_now > once_until) { once_dir = -1; anim_next = 0; }
@@ -3054,7 +3058,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 /* ANIM <0|1> [dir] [steps] [min_pct]: enable/disable the MTK hardware page-turn animation */
                 int a = anim_mode, d = anim_dir, s = anim_steps, mp = anim_min_pct;
                 if (sscanf(line + 4, "%d %d %d %d", &a, &d, &s, &mp) >= 1) {
-                    anim_mode = (a >= 0 && a <= 5) ? a : 1;
+                    anim_mode = (a >= 0 && a <= 6) ? a : 1;
                     if (d >= 0 && d <= 3) anim_dir = d;
                     if (s > 0) anim_steps = s > MTK_MAX_SWIPE ? MTK_MAX_SWIPE : s;
                     if (mp > 0 && mp <= 100) anim_min_pct = mp;
@@ -3188,8 +3192,13 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         memmove(acc, line, alen);
         /* leading edge: after a quiet moment the first frame goes out at once (a tap or a button press must answer quickly);
            only frames that follow closely (scrolling, animations) are merged */
-        if (!(have || page >= 0) || settle_ms <= 0 || pace || redraw || full || quit || now_ms() - last_draw_ms > 350 ||
-            scroll_active(now_ms())) break;
+        {
+            long long now_s = now_ms();
+            int page_band = rall || (ry1 > ry0 && ry0 <= LH * 22 / 100 && ry1 >= LH * 78 / 100 && (ry1 - ry0) * 5 >= LH * 2);
+            if (!(have || page >= 0) || settle_ms <= 0 || pace || redraw || full || quit || now_s - last_draw_ms > 350 ||
+                scroll_active(now_s) ||
+                (!merged && turn_quiet_ms == 0 && page_band && now_s - last_input_ms < 800)) break;
+        }
         {
             long long nowt = now_ms();
             if (!tstart) tstart = nowt;

@@ -191,7 +191,12 @@ heap_va_fix() { # build.prop
 zram_algo_lz4() {
     _za_f=${1:-/sys/block/zram0}/comp_algorithm
     [ -w "$_za_f" ] || return 0
-    for _za_a in zstd lz4 lzo; do
+    if lowmem_ram 2>/dev/null; then
+        _za_list="zstd lz4 lzo"
+    else
+        _za_list="lz4 zstd lzo"
+    fi
+    for _za_a in $_za_list; do
         if grep -qw "$_za_a" "$_za_f" 2>/dev/null; then
             echo "$_za_a" > "$_za_f" 2>/dev/null && break
         fi

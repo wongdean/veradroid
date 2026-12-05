@@ -15,9 +15,12 @@ for h in k49 legacy; do
 done
 for h in pw6 k49 legacy; do
     b=host/$h/boot
-    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/stop.sh; do
+    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/lib/afterboot.sh host/$h/boot/veradroid.sh $b/stop.sh; do
         sh -n "$f" || fail "syntax $f"
     done
+    grep -q 'weread_cache_guard' "host/$h/boot/veradroid.sh" || fail "$h veradroid.sh missing weread_cache_guard"
+    grep -q 'code_cache:2m' "$b/lib/afterboot.sh" || fail "$h afterboot.sh missing 6-dir weread tmpfs"
+    grep -q 'index(\$2, wr) == 1' "$b/stop.sh" || fail "$h stop.sh missing weread tmpfs unmount"
     grep -q 'usleep 800000' "$b/lib/sleep.sh" && fail "$h sleep.sh still has upstream 800ms second FULL flash (Decision 3a)"
     grep -q 'sleep\.wake_up' "$b/lib/sleep.sh" || fail "$h sleep.sh does not record sleep.wake_up"
     for k in WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC; do
@@ -44,6 +47,19 @@ echo "$out" | grep -q 'AUTO_1G=0 saved=1' || fail "KSM auto did not disable pre-
 echo "$out" | grep -q 'RESTORE_1G=1' || fail "ksm_restore failed: $out"
 echo "$out" | grep -q 'FORCE_ON=1' || fail "KSM=on override failed: $out"
 echo "$out" | grep -q 'LOWMEM=1' || fail "KSM=auto on lowmem failed: $out"
+
+mkdir -p "$T/zram"
+out_zr=$(T="$T" sh -c '
+    lowmem_ram() { return 1; }
+    . host/pw6/boot/lib/memory.sh
+    echo "lzo zstd lz4" > "$T/zram/comp_algorithm"
+    zram_algo_lz4 "$T/zram"; echo "HIGH=$(cat $T/zram/comp_algorithm)"
+    lowmem_ram() { return 0; }
+    echo "lzo zstd lz4" > "$T/zram/comp_algorithm"
+    zram_algo_lz4 "$T/zram"; echo "LOW=$(cat $T/zram/comp_algorithm)"
+' 2>&1) || fail "zram_algo_lz4 test crashed: $out_zr"
+echo "$out_zr" | grep -q '^HIGH=lz4$' || fail "zram >=700MB did not prefer lz4: $out_zr"
+echo "$out_zr" | grep -q '^LOW=zstd$' || fail "zram lowmem did not prefer zstd: $out_zr"
 
 mkdir -p "$T/proc/101" "$T/proc/202" "$T/wfp"
 echo 0 > "$T/proc/101/oom_score_adj"
@@ -151,5 +167,36 @@ echo "$out_wifi" | grep -q '^MIN59=0$' || fail "wifi turned off before 60 min: $
 echo "$out_wifi" | grep -q '^RECONN_CLR=0$' || fail "reconnect did not reset wifi.nonet: $out_wifi"
 echo "$out_wifi" | grep -q '^BEFORE60=0$' || fail "wifi turned off at 3599s after reconnect: $out_wifi"
 echo "$out_wifi" | grep -q '^AFTER60=SET 0;$' || fail "wifi did not turn off at 3600s continuous none: $out_wifi"
+
+# ---- 6. WeRead cache guard (>60MB -> <=40MB, never touches DBs/books) ----
+WCG=$T/wcg
+mkdir -p "$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage" \
+         "$WCG/sys/data/data/com.tencent.weread.eink/cache/downloader" \
+         "$WCG/sys/data/data/com.tencent.weread.eink/databases" "$WCG/w"
+awk '/^weread_cache_guard\(\)/,/^}/' host/pw6/boot/veradroid.sh > "$T/wcg.sh"
+dd if=/dev/zero of="$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/old.bin" bs=1048576 count=32 2>/dev/null
+dd if=/dev/zero of="$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/mid.bin" bs=1048576 count=20 2>/dev/null
+touch -t 202601010000 "$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/old.bin"
+touch -t 202601020000 "$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/mid.bin"
+dd if=/dev/zero of="$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/new.bin" bs=1048576 count=16 2>/dev/null
+echo keep > "$WCG/sys/data/data/com.tencent.weread.eink/cache/downloader/book.bin"
+echo db > "$WCG/sys/data/data/com.tencent.weread.eink/databases/wr.db"
+out_wcg=$(SYS="$WCG/sys" W="$WCG/w" T="$T" WCG="$WCG" sh -c '
+    t() { echo "$*"; }
+    if ! stat -c "%Y %s" "$WCG/sys" >/dev/null 2>&1; then
+        stat() { [ "$1" = "-c" ] && shift && shift; /usr/bin/stat -f "%m %z" "$1"; }
+    fi
+    . "$T/wcg.sh"
+    weread_cache_guard
+    echo "OLD=$([ -f $WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/old.bin ] && echo 1 || echo 0)"
+    echo "NEW=$([ -f $WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage/new.bin ] && echo 1 || echo 0)"
+    echo "DL=$(cat $WCG/sys/data/data/com.tencent.weread.eink/cache/downloader/book.bin)"
+    echo "DB=$(cat $WCG/sys/data/data/com.tencent.weread.eink/databases/wr.db)"
+' 2>&1) || fail "weread_cache_guard test crashed: $out_wcg"
+echo "$out_wcg" | grep -q 'pruned ' || fail "weread_cache_guard did not prune >60MB cache: $out_wcg"
+echo "$out_wcg" | grep -q '^OLD=0$' || fail "oldest cache file not pruned first: $out_wcg"
+echo "$out_wcg" | grep -q '^NEW=1$' || fail "newest cache file wrongly pruned: $out_wcg"
+echo "$out_wcg" | grep -q '^DL=keep$' || fail "downloader dir touched by cache guard: $out_wcg"
+echo "$out_wcg" | grep -q '^DB=db$' || fail "databases touched by cache guard: $out_wcg"
 
 echo "PASS kt7-power-slim"
