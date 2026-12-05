@@ -245,13 +245,12 @@ sleep_apply_body() {
             t "screensaver off: display bridge was gone, restarting it"
             display_start 3>&-
         fi
+        if [ -r /proc/uptime ]; then read -r _sw_wu _ < /proc/uptime 2>/dev/null; echo "${_sw_wu%%.*}" > $W/sleep.wake_up; fi
         if ! epd_send FULL; then
             sleep_plog "wake active: epd_send FULL failed, retrying after 500ms"
             usleep 500000 2>/dev/null || sleep 1
             epd_send FULL || sleep_plog "wake active: epd_send FULL retry failed"
         fi
-        # 兜底盖掉 Kindle 原生 blanket 晚到的「正在唤醒」遮罩（Colorsoft 长休眠后偶发）
-        ( usleep 800000 2>/dev/null || sleep 1; [ ! -f "$X/ctl/sleep" ] && [ "$(cat "$W/sleep.cur" 2>/dev/null)" = active ] && epd_send FULL ) </dev/null >/dev/null 2>&1 3>&- &
         t "screensaver off, android thawed"
         sleep_plog "wake active (thawed, display restored)"
         # 休眠期间充电/耗电后 Android（healthd）刚解冻，不等 watchdog（最长 120s 轮询）：立即触发电池 uevent 并更新 ctl/status

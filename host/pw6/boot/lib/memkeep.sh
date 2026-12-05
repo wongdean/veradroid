@@ -107,6 +107,17 @@ mem_keep_tick() {
         echo 1 > $MEMKEEP_CG/memory.move_charge_at_immigrate 2>/dev/null
         t "memkeep: cgroup vdkeep (swappiness 0) for home / ime${MEM_KEEP_APPS:+ / $MEM_KEEP_APPS}"
     fi
+    _mk_up=
+    if [ -r "${WIFI_UPTIME:-/proc/uptime}" ]; then
+        read -r _mk_up _ < "${WIFI_UPTIME:-/proc/uptime}" 2>/dev/null; _mk_up=${_mk_up%%.*}
+        case "$_mk_up" in ''|*[!0-9]*) _mk_up= ;; esac
+    fi
+    if [ -n "$_mk_up" ] && [ -r $W/memkeep.t ]; then
+        read -r _mk_pt _ < $W/memkeep.t 2>/dev/null
+        case "$_mk_pt" in ''|*[!0-9]*) _mk_pt= ;; esac
+        [ -n "$_mk_pt" ] && [ "$_mk_up" -ge "$_mk_pt" ] && [ $((_mk_up - _mk_pt)) -lt 60 ] && return 0
+    fi
+    [ -n "$_mk_up" ] && echo "$_mk_up" > $W/memkeep.t
     for mk_p in com.veradroid.home com.veradroid.ime $(echo "$MEM_KEEP_APPS" | tr ',' ' ') $(mem_knob_pkgs KEEPALIVE 1); do
         for mk_id in $(pidof "$mk_p" 2>/dev/null); do
             grep -qx "$mk_id" $MEMKEEP_CG/cgroup.procs 2>/dev/null || echo "$mk_id" > $MEMKEEP_CG/cgroup.procs 2>/dev/null
@@ -278,7 +289,7 @@ mem_fg() {
     [ "$mf_locked" = 1 ] && memfg_unlock
     [ "$mf_changed" = 1 ] || return 0
     wifi_idle_wake
-    [ "$mf_new" = home ] && mem_keep_tick
+    [ "$mf_new" = home ] && { rm -f $W/memkeep.t; mem_keep_tick; }
     if [ "$mf_sched" = 1 ]; then
         ( sleep "${BG_FREEZE_DELAY:-15}"; bg_freeze_sweep ) </dev/null >/dev/null 2>&1 &
     fi
@@ -385,8 +396,59 @@ boot_block_apply() {
     return 0
 }
 
+# ---- 无可用网络持续超时自动关 Wi-Fi（WIFI_NONET_OFF_MIN；仅无网时计时，已连网从不关，不防居家调试）----
+wifi_nonet_tick() {
+    [ "${WIFI_NONET_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.nonet $W/wifi.nonet.chk; return 0; }
+    type wifi_set >/dev/null 2>&1 || return 0
+    { [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ]; } && { rm -f $W/wifi.nonet; return 0; }
+    _wn_s=
+    if [ -r $W/net.sig ]; then read -r _wn_s < $W/net.sig 2>/dev/null
+    elif type net_sig >/dev/null 2>&1; then _wn_s=$(net_sig 2>/dev/null)
+    else return 0; fi
+    if [ -n "$_wn_s" ] && [ "$_wn_s" != none ]; then
+        { [ -f $W/wifi.nonet ] || [ -f $W/wifi.nonet.chk ]; } && rm -f $W/wifi.nonet $W/wifi.nonet.chk
+        return 0
+    fi
+    _wn_up=0
+    if [ -r "${WIFI_UPTIME:-/proc/uptime}" ]; then read -r _wn_up _ < "${WIFI_UPTIME:-/proc/uptime}" 2>/dev/null; _wn_up=${_wn_up%%.*}; fi
+    case "$_wn_up" in ''|*[!0-9]*) _wn_up=0 ;; esac
+    if [ -r $W/sleep.wake_up ]; then
+        read -r _wn_wk _ < $W/sleep.wake_up 2>/dev/null
+        case "$_wn_wk" in ''|*[!0-9]*) _wn_wk= ;; esac
+        if [ -n "$_wn_wk" ] && [ "$_wn_up" -ge "$_wn_wk" ] && [ $((_wn_up - _wn_wk)) -lt 90 ]; then
+            return 0
+        fi
+    fi
+    if type wifi_state >/dev/null 2>&1; then
+        _wn_ct=; _wn_cs=
+        [ -r $W/wifi.nonet.chk ] && read -r _wn_ct _wn_cs _ < $W/wifi.nonet.chk 2>/dev/null
+        case "$_wn_ct" in ''|*[!0-9]*) _wn_ct= ;; esac
+        if [ -z "$_wn_ct" ] || [ "$_wn_up" -lt "$_wn_ct" ] || [ $((_wn_up - _wn_ct)) -ge 120 ]; then
+            _wn_cs=$(wifi_state 2>/dev/null)
+            echo "$_wn_up ${_wn_cs:-1}" > $W/wifi.nonet.chk
+        fi
+        [ "$_wn_cs" = 0 ] && { rm -f $W/wifi.nonet; return 0; }
+    fi
+    _wn_now=$(date +%s)
+    if [ ! -r $W/wifi.nonet ]; then
+        echo "$_wn_now" > $W/wifi.nonet
+        return 0
+    fi
+    read -r _wn_since _ < $W/wifi.nonet 2>/dev/null
+    case "$_wn_since" in ''|*[!0-9]*) echo "$_wn_now" > $W/wifi.nonet; return 0 ;; esac
+    [ "$_wn_now" -lt "$_wn_since" ] && { echo "$_wn_now" > $W/wifi.nonet; return 0; }
+    if [ $((_wn_now - _wn_since)) -ge $((WIFI_NONET_OFF_MIN * 60)) ]; then
+        type net_sig >/dev/null 2>&1 && [ "$(net_sig 2>/dev/null)" != none ] && { rm -f $W/wifi.nonet $W/wifi.nonet.chk; return 0; }
+        if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+            rm -f $W/wifi.nonet; echo "$_wn_up 0" > $W/wifi.nonet.chk; return 0
+        fi
+        wifi_set 0 && { rm -f $W/wifi.nonet; echo "$_wn_up 0" > $W/wifi.nonet.chk; t "wifi: no usable network for ${WIFI_NONET_OFF_MIN} min, turned off"; }
+    fi
+    return 0
+}
 # ---- Wi-Fi 空闲关闭（WIFI_IDLE_OFF_MIN）----
 wifi_idle_tick() {
+    wifi_nonet_tick
     [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || return 0
     type wifi_dev >/dev/null 2>&1 && type wifi_set >/dev/null 2>&1 || return 0
     [ -f $W/wifi.idleoff ] && return 0

@@ -449,13 +449,19 @@ watchdog() {
             # 桌面 / 输入法不换出、后台应用定时停止（memkeep.sh）
             type mem_keep_tick >/dev/null 2>&1 && { mem_keep_tick; bg_stop_tick; wifi_idle_tick; }
             type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
-            # 清单里的应用装了 / 更新了（应用自己更新也算）：按新版本的清单再做一遍瘦身（appslim.sh）
-            type appslim_tick >/dev/null 2>&1 && appslim_tick
+            # 清单里的应用装了 / 更新了（应用自己更新也算）：按新版本的清单再做一遍瘦身（appslim.sh，每 3 轮 = 60 秒）
+            [ $((wd_tick % 3)) -eq 1 ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
             # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
-            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。pid 变了就重新设一次。
-            ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
+            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。先用 $W/ss.pid + /proc/<pid>/comm 零 fork 校验，变了再查 pidof。
+            ss=; _wss=; [ -r $W/ss.pid ] && read -r _wss < $W/ss.pid 2>/dev/null
+            if [ -n "$_wss" ] && [ -r "/proc/$_wss/comm" ]; then
+                read -r _wcm < "/proc/$_wss/comm" 2>/dev/null
+                [ "$_wcm" = system_server ] && ss=$_wss
+            fi
+            [ -n "$ss" ] || ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
             if [ -n "$ss" ]; then
-                case "$(sed 's/.*) //' /proc/$ss/stat 2>/dev/null)" in
+                read -r _wst < "/proc/$ss/stat" 2>/dev/null || _wst=
+                case "${_wst#*) }" in
                     T*) t "watchdog: system_server ($ss) stuck in T state while unfrozen, sending SIGCONT"; kill -CONT $(ns_pids 2>/dev/null) 2>/dev/null ;;
                 esac
             fi
@@ -477,15 +483,15 @@ watchdog() {
         if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && [ ! -f $W/idlefz ]; then
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
             type net_watch_tick >/dev/null 2>&1 && net_watch_tick    # Kindle 的网络变了 / 定时：从 Android 里查一次网络（network.sh）
-            [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
+            [ $((wd_tick % 3)) -eq 1 ] && [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
         fi
         type bat_log >/dev/null 2>&1 && bat_log
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0
         elif [ ! -f $W/idlefz ]; then bat_poke_tick; fi
-        # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后立刻触发
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
+        # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后每 60s 触发
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ $((wd_tick % 3)) -eq 1 ] && type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
         # 系统盘快满了就自动扩（storage.sh）。冻结时不做。
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ $((wd_tick % 3)) -eq 1 ] && type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
         # 书 / 媒体目录放在 Kindle 空间时，vfat 掉线要把目录盖成只读空目录（media.sh）
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type media_guard >/dev/null 2>&1 && media_guard; }
         # 桌面的备用通道（fix/input-display-1126）：ctl/cmd 没人读时，桌面把用户点的 回 Kindle / 重启 / 关机 / 诊断 写成它自己目录里的

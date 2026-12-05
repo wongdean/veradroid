@@ -223,15 +223,53 @@ net_frozen() { # Android 处于屏保或冻结态：不要做探测或重启 sli
         return 1
     fi
 }
+net_slirp_mode() {
+    [ "${NET_OFFLINE_SYNC:-1}" = 1 ] || return 1
+    [ "$(cat $W/mode 2>/dev/null)" = chroot ] && return 1
+    type hostns >/dev/null 2>&1 && hostns && return 1
+    _ns_p=$(cat $W/slirp.pid 2>/dev/null)
+    [ -n "$_ns_p" ] || return 1
+    return 0
+}
+net_offline_sync() { # none | <sig>：Kindle 没网时拉下 eth0 并暂停 slirp（省去 500ms 定时器和应用断网空转）；恢复连网时先放开 slirp 再拉起 eth0
+    net_slirp_mode || return 0
+    if [ "$1" = none ]; then
+        [ -f $W/net.offline ] && return 0
+        net_frozen && return 0
+        type vd_in >/dev/null 2>&1 || return 0
+        _nos_in=$(vd_in) || return 0
+        vd_timeout 3 $_nos_in /system/bin/ip link set dev eth0 down >/dev/null 2>&1 || true
+        kill -STOP "$(cat $W/slirp.pid 2>/dev/null)" 2>/dev/null || true
+        : > $W/net.offline
+        t "net: kindle offline, eth0 down & slirp paused"
+    else
+        [ -f $W/net.offline ] || return 0
+        rm -f $W/net.offline
+        kill -CONT "$(cat $W/slirp.pid 2>/dev/null)" 2>/dev/null || true
+        if ! net_frozen && type vd_in >/dev/null 2>&1; then
+            _nos_in=$(vd_in) && vd_timeout 3 $_nos_in /system/bin/ip link set dev eth0 up >/dev/null 2>&1 || true
+        fi
+        t "net: kindle online, slirp resumed & eth0 up"
+    fi
+}
 # $1 = 为什么查（resume / thaw / change / periodic / manual）。在后台跑；同时只有一个。
 net_heal() {
     [ -f $W/booted ] || return 0
     nh_why=$1
     net_frozen && { t "net check ($nh_why): android frozen/saver, skipping"; return 0; }
     [ "$nh_why" = resume ] && rm -f $W/net.fail
-    # 醒来以后 Kindle 要几秒到几十秒才重新连上 Wi-Fi：等它（最多 90 秒）。Kindle 自己没网（Wi-Fi 关着、飞行模式）就不是我们的事
-    _nh_nudged=0
-    i=0; while ! net_host_up && ! net_frozen && [ $i -lt 45 ]; do
+    if ! net_host_up && type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+        t "net check ($nh_why): wifi is off, skipping wait"
+        net_offline_sync none
+        return 0
+    fi
+    # 醒来以后 Kindle 要几秒到几十秒才重新连上 Wi-Fi：resume 最多等 24 秒（12 轮，第 6 秒 nudge 一次），其它最多 90 秒；
+    # 期间 Wi-Fi 被关掉则立即结束。Kindle 自己没网（Wi-Fi 关着、飞行模式）时停掉 slirp / eth0 省电。
+    _nh_nudged=0; _nh_max=45; [ "$nh_why" = resume ] && _nh_max=12
+    i=0; while ! net_host_up && ! net_frozen && [ $i -lt $_nh_max ]; do
+        if [ $i -gt 0 ] && [ $((i % 3)) -eq 0 ] && type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+            break
+        fi
         if [ "$nh_why" = resume ] && [ $_nh_nudged = 0 ] && [ $i -eq 3 ]; then
             _nh_nudged=1
             if [ "$(wifi_state 2>/dev/null)" = 1 ]; then
@@ -243,7 +281,8 @@ net_heal() {
         sleep 2; i=$((i + 1))
     done
     net_frozen && { t "net check ($nh_why): android frozen/saver while waiting, skipping"; return 0; }
-    net_host_up || { t "net check ($nh_why): kindle has no network itself, nothing to do"; return 0; }
+    net_host_up || { t "net check ($nh_why): kindle has no network itself, nothing to do"; net_offline_sync none; return 0; }
+    net_offline_sync online
     net_sig > $W/netheal.sig 2>/dev/null     # 这次检查开始时的网络：探测失败后和现在比，变了就是 Wi-Fi 在探测的时候被重建，不是真断网
     # chroot：给 Android 的那份（DNS 等）按 Kindle 现在的重写，但只在默认路由还在同一块网卡上时（Wi-Fi 断着、走 USB 网络的那一刻
     # 写进去的 iface=usb0 会让以太网服务一直等一块它不跟踪的网卡：模拟器实测）
@@ -331,16 +370,22 @@ net_heal_kick() {
 # 看门狗每轮（没冻结时）调：Kindle 的网络变了 → 查；用着的时候每 NET_CHECK_S 秒查一次（屏保 / 冻结时不查）
 net_watch_tick() {
     [ -f $W/booted ] || return 0
-    nw_s=$(net_sig); nw_now=$(cut -d. -f1 ${NET_UPTIME:-/proc/uptime})
+    nw_s=$(net_sig); read -r nw_now _ < "${NET_UPTIME:-/proc/uptime}" 2>/dev/null; nw_now=${nw_now%%.*}
     if [ "$nw_s" != "$(cat $W/net.sig 2>/dev/null)" ]; then
-        [ -f $W/net.sig ] || { echo "$nw_s" > $W/net.sig; echo "$nw_now start" > $W/net.last; return 0; }   # 这次运行的第一轮：只记下来
+        if [ ! -f $W/net.sig ]; then
+            echo "$nw_s" > $W/net.sig; echo "$nw_now start" > $W/net.last
+            net_offline_sync "$nw_s"
+            return 0   # 这次运行的第一轮：只记下来（若已断网则先同步停掉 slirp/eth0）
+        fi
         echo "$nw_s" > $W/net.sig
+        net_offline_sync "$nw_s"
         [ "$nw_s" = none ] || { t "net: kindle network changed: $nw_s"; net_heal_kick change; }
         return 0
     fi
+    net_offline_sync "$nw_s"
     [ "${NET_CHECK_S:-600}" -gt 0 ] 2>/dev/null || return 0
     [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
-    nw_l=$(cut -d' ' -f1 $W/net.last 2>/dev/null)
+    read -r nw_l _ < $W/net.last 2>/dev/null
     [ $((nw_now - ${nw_l:-0})) -ge ${NET_CHECK_S:-600} ] || return 0
     echo "$nw_now pending" > $W/net.last
     [ "$nw_s" = none ] || net_heal_kick periodic

@@ -174,8 +174,26 @@ swapon_prio() { # <prio> <dev_or_file>
     swapon -p "$1" "$2" 2>/dev/null || swapon "$2" 2>/dev/null
 }
 KSM_SYS=${KSM_SYS:-/sys/kernel/mm/ksm}
+ksm_want() {
+    case "${KSM:-auto}" in
+        0|off) return 1 ;;
+        1|on) return 0 ;;
+        *)
+            type lowmem_ram >/dev/null 2>&1 && lowmem_ram && return 0
+            _km_mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+            [ -n "$_km_mt" ] && [ "$_km_mt" -lt 700000 ] 2>/dev/null ;;
+    esac
+}
 ksm_on() {
     [ -w "$KSM_SYS/run" ] || return 0
+    if ! ksm_want; then
+        [ "$(cat "$KSM_SYS/run" 2>/dev/null)" = 1 ] && {
+            [ -f "$W/ksm.state" ] || echo 1 > "$W/ksm.state" 2>/dev/null || true
+            echo 0 > "$KSM_SYS/run" 2>/dev/null || true
+        }
+        t "ksm: off (KSM=${KSM:-auto}, >=700MB RAM)"
+        return 0
+    fi
     [ -f "$W/ksm.state" ] || cat "$KSM_SYS/run" > "$W/ksm.state" 2>/dev/null || true
     [ -w "$KSM_SYS/pages_to_scan" ] && echo 64 > "$KSM_SYS/pages_to_scan" 2>/dev/null || true
     [ -w "$KSM_SYS/sleep_millisecs" ] && echo 500 > "$KSM_SYS/sleep_millisecs" 2>/dev/null || true

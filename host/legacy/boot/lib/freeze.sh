@@ -83,7 +83,7 @@ android_thaw() {
     rm -f $W/idlefz
     vinput_reset thaw
     cpu_gov_restore 2>/dev/null || true
-    net_resume
+    [ -f $W/net.offline ] || net_resume
     freezer_setup || return 1
     if fz_signal; then
         kill -CONT $(ns_pids) 2>/dev/null
@@ -102,7 +102,7 @@ android_thaw_staged() {
     dl=${1:-3}
     vinput_reset thaw
     cpu_gov_restore 2>/dev/null || true
-    net_resume
+    [ -f $W/net.offline ] || net_resume
     freezer_setup || return 1
     ss=$(for p in $(ns_pids); do [ "$(cat /proc/$p/comm 2>/dev/null)" = system_server ] && { echo $p; break; }; done)
     [ -n "$ss" ] || { android_thaw; return; }
