@@ -74,6 +74,10 @@ diag_save() {
         fi
     done
     if kill -0 "$P" 2>/dev/null && [ ! -f $W/frozen ]; then
+        : > $W/diag.busy
+        if [ -f $W/logd.stopped ]; then
+            { type _logd_ctl >/dev/null 2>&1 && _logd_ctl ctl.start || adb_sh 'setprop ctl.start logd' >/dev/null 2>&1; } && { rm -f $W/logd.stopped; sleep 1; }
+        fi
         # Full Android state: all logcat buffers (main/system/crash/events/
         # kernel/radio), every dumpsys service, props, settings, network.
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -G 8M' >/dev/null 2>&1 || true
@@ -128,6 +132,7 @@ diag_save() {
             adb_sh 'export PATH=/system/bin:/system/xbin; df -h' > $d/android-df.txt 2>&1
             adb_sh 'export PATH=/system/bin:/system/xbin; mount' > $d/android-mounts.txt 2>&1
         fi
+        rm -f $W/diag.busy
     fi
     t "diagnostics saved: $d"
 }
@@ -495,6 +500,7 @@ watchdog() {
             if [ "$wd_low" = 1 ]; then
                 [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1 && bgnice_tick     # 后台应用降优先级（bgnice.sh）
                 [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
+                [ -f $W/booted ] && type logd_idle_sync >/dev/null 2>&1 && logd_idle_sync
                 [ -f $W/booted ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
                 type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge
                 type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync

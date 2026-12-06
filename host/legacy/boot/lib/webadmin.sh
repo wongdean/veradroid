@@ -625,8 +625,9 @@ wa_adbstart() { # 分钟（5..240，默认 30）
     [ "$sec" = 1 ] || { adb_sh_t 8 'setprop ro.adb.secure 1' >/dev/null 2>&1; sec=$(adb_sh_t 8 'getprop ro.adb.secure' 2>/dev/null | tr -d '\r\n'); }
     [ "$sec" = 1 ] || { echo "adb.error=insecure"; wa_log "adb: ro.adb.secure is '$sec', not starting"; wa_adbstop fail >/dev/null; return 1; }
     wa_adb_fwd_on || { wa_adbstop fail >/dev/null; return 1; }
-    # 重启 adbd 让它读新的端口、公钥和 ro.adb.secure
-    adb_sh_t 10 "setprop ctl.stop adbd; setprop service.adb.tcp.port $WA_ADBPORT; setprop ctl.start adbd" >/dev/null 2>&1
+    _wa_lgd=; [ -f $W/logd.stopped ] && _wa_lgd='setprop ctl.start logd; '
+    # 重启 adbd 让它读新的端口、公钥和 ro.adb.secure（若之前因省电停掉 logd，一并拉起）
+    adb_sh_t 10 "${_wa_lgd}setprop ctl.stop adbd; setprop service.adb.tcp.port $WA_ADBPORT; setprop ctl.start adbd" >/dev/null 2>&1 && rm -f $W/logd.stopped
     i=0; while [ $i -lt 10 ] && ! wa_adb_on; do sleep 1; i=$((i+1)); done
     wa_adb_on || { echo "adb.error=start"; wa_adbstop fail >/dev/null; return 1; }
     echo "$(cat $W/adb.until) $m" > $X/ctl/adb.on 2>/dev/null   # 桌面的设置开关读它（只是显示，不当凭据）

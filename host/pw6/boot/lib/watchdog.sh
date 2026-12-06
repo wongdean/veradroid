@@ -75,6 +75,10 @@ diag_save() {
         fi
     done
     if kill -0 "$P" 2>/dev/null && [ ! -f $W/frozen ]; then
+        : > $W/diag.busy
+        if [ -f $W/logd.stopped ]; then
+            { type _logd_ctl >/dev/null 2>&1 && _logd_ctl ctl.start || adb_sh 'setprop ctl.start logd' >/dev/null 2>&1; } && { rm -f $W/logd.stopped; sleep 1; }
+        fi
         # Full Android state: all logcat buffers (main/system/crash/events/
         # kernel/radio), every dumpsys service, props, settings, network.
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -G 8M' >/dev/null 2>&1 || true
@@ -129,6 +133,7 @@ diag_save() {
             adb_sh 'export PATH=/system/bin:/system/xbin; df -h' > $d/android-df.txt 2>&1
             adb_sh 'export PATH=/system/bin:/system/xbin; mount' > $d/android-mounts.txt 2>&1
         fi
+        rm -f $W/diag.busy
     fi
     t "diagnostics saved: $d"
 }
@@ -513,6 +518,7 @@ watchdog() {
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
             type net_watch_tick >/dev/null 2>&1 && net_watch_tick    # Kindle 的网络变了 / 定时：从 Android 里查一次网络（network.sh）
             [ "$wd_low" = 1 ] && [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
+            [ "$wd_low" = 1 ] && [ -f $W/booted ] && type logd_idle_sync >/dev/null 2>&1 && logd_idle_sync
         fi
         type bat_log >/dev/null 2>&1 && bat_log
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0

@@ -18,11 +18,13 @@ settings_defaults() {
     WIFI_NONET_OFF_MIN=0   # Kindle 持续没有可用网络（未连上 Wi-Fi / 无路由 IP）超过这么多分钟就关 Wi-Fi（已连上网从不关）；0 = 不关
     KSM=auto               # 内核同页合并（KSM）：auto（仅 < 700 MB 低内存机型开启）| on | off
     NET_OFFLINE_SYNC=1     # Kindle 断网时同步拉下容器 eth0 并暂停 slirp（省功耗），恢复连网时自动拉起；0 = 关闭
+    NET_CHECK_S=0          # 在用期间定期公网探测间隔（秒；断网重连 / 屏保唤醒 / 返回重开已有事件触发）：0 = 关闭定期探测
     BG_RESTRICT=1          # 1 = 用 Android 原生 RUN_IN_BACKGROUND + Data Saver 限制非白名单第三方应用后台运行/联网（无 ANR）；0 = 恢复
     BG_RUN_ALLOW=          # 允许后台运行的第三方应用（逗号分隔的包名；KEEPALIVE=1 / BOOT_ALLOW / 音频下载类已自动豁免）
     CPU_GOV=auto           # Android 运行期 CPU 调速器：auto（5.x+ 内核优先 schedutil）| stock（沿用 Kindle 原厂）| schedutil | ondemand | ...
     SLIM=1                 # 系统瘦身（lib/slim.sh）：1 = 停掉用不上的系统服务，0 = 原样
     HIDE_SU=1              # 1 = 应用看不到 su（lib/slim.sh su_hide：/system/xbin/su 改名 vdsu；加固应用见到 su 就自杀），0 = 原样
+    LOGD_IDLE_STOP=1       # 开机完成且非 debugboot / 无线 ADB 时停掉 Android logd（省后台唤醒与内存；0 = 保持运行）
     LOWMEM=auto            # 低内存模式：auto = 内存不到约 700 MB 的机型自动开，on / off = 强制开 / 关（见下面 lowmem 的说明）
     KINDLE_UI=auto         # Android 在前台时 Kindle 自己的界面怎么处置（lib/framework.sh）：keep 只暂停 | freeze 再把后台进程冻住 |
                            # stop 把 Java 框架和书库程序停掉腾内存（返回 Kindle 约一分钟）| auto = 低内存模式用 stop，否则 freeze
@@ -290,7 +292,7 @@ epd_send_smooth() { epd_send PACE ${KFB_PACE:-0}; epd_send CLEAN ${KFB_CLEAN:-0}
 settings_publish() {
     if type _vd_uniq >/dev/null 2>&1; then _vd_uniq sp_u; else sp_u="$$"; fi
     sp_t="$X/settings.tmp.$sp_u"
-    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK UPDATE_BACKUP UPDATE_CHANNEL WEBVIEW; do eval "echo $k=\${GLOB_$k:-\$$k}"; done; echo "ACCEL_HW=$(if [ "${ACCEL_HW:-0}" = 1 ] || [ "${HAS_ACCEL:-0}" = 1 ] || [ -n "$(type input_find_accel >/dev/null 2>&1 && input_find_accel)" ]; then echo 1; else echo 0; fi)"; } > "$sp_t" \
+    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK UPDATE_BACKUP UPDATE_CHANNEL WEBVIEW; do eval "echo $k=\${GLOB_$k:-\$$k}"; done; echo "ACCEL_HW=$(if [ "${ACCEL_HW:-0}" = 1 ] || [ "${HAS_ACCEL:-0}" = 1 ] || [ -n "$(type input_find_accel >/dev/null 2>&1 && input_find_accel)" ]; then echo 1; else echo 0; fi)"; } > "$sp_t" \
         && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat $W/sysfont/android 2>/dev/null)" >> "$sp_t" \
         && printf 'WEBVIEW_ALT_OK=%s\nWEBVIEW_HAVE=%s\nWEBVIEW_LIVE=%s\n' "$(lowmem_ram && echo 0 || echo 1)" "$(type webview_ok >/dev/null 2>&1 && webview_ok && echo 1 || echo 0)" "$(cat $W/webview.mode 2>/dev/null)" >> "$sp_t" \
         && mv -f "$sp_t" $X/settings \
@@ -308,7 +310,7 @@ settings_apply() {
     if [ -s "$sfile" ]; then
         sa_raw=" $(tr '\n' ' ' < "$sfile") "
         : > "$sfile.upd"
-        for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK WEBVIEW; do
+        for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK WEBVIEW; do
             case "$sa_raw" in *" $k="*) ;; *) continue ;; esac
             v=$(sed -n "s/^$k=//p" "$sfile" | tail -1)
             [ -n "$v" ] || continue
@@ -322,11 +324,12 @@ settings_apply() {
                 KFB_AUTO_ROTATE=0|KFB_AUTO_ROTATE=1|KFB_AUTO_ROTATE=default) ;; KFB_AUTO_ROTATE=*) continue ;;
                 KSM=auto|KSM=on|KSM=off|KSM=default) ;; KSM=*) continue ;;
                 NET_OFFLINE_SYNC=0|NET_OFFLINE_SYNC=1|NET_OFFLINE_SYNC=default) ;; NET_OFFLINE_SYNC=*) continue ;;
+                LOGD_IDLE_STOP=0|LOGD_IDLE_STOP=1|LOGD_IDLE_STOP=default) ;; LOGD_IDLE_STOP=*) continue ;;
                 BG_RESTRICT=0|BG_RESTRICT=1|BG_RESTRICT=default) ;; BG_RESTRICT=*) continue ;;
                 CPU_GOV=auto|CPU_GOV=stock|CPU_GOV=schedutil|CPU_GOV=ondemand|CPU_GOV=interactive|CPU_GOV=conservative|CPU_GOV=powersave|CPU_GOV=default) ;; CPU_GOV=*) continue ;;
                 BOOST_KHZ=auto|BOOST_KHZ=default) ;; BOOST_KHZ=*[!0-9]*) continue ;;
-                WIFI_IDLE_OFF_MIN=default|WIFI_NONET_OFF_MIN=default|WIFI_IDLE_BPS=default) ;;
-                WIFI_IDLE_OFF_MIN=*[!0-9]*|WIFI_NONET_OFF_MIN=*[!0-9]*|WIFI_IDLE_BPS=*[!0-9]*) continue ;;
+                WIFI_IDLE_OFF_MIN=default|WIFI_NONET_OFF_MIN=default|WIFI_IDLE_BPS=default|NET_CHECK_S=default) ;;
+                WIFI_IDLE_OFF_MIN=*[!0-9]*|WIFI_NONET_OFF_MIN=*[!0-9]*|WIFI_IDLE_BPS=*[!0-9]*|NET_CHECK_S=*[!0-9]*) continue ;;
             esac
             printf '%s=%s\n' "$k" "$v" >> "$sfile.upd"
         done
@@ -378,12 +381,13 @@ settings_apply() {
             t "settings: SYSTEM_FONT rejected"
         fi
     fi
-    sa_dns_ch=0; sa_flash_ch=0; sa_anim_ch=0; sa_bgr_ch=0; sa_cgov_ch=0
+    sa_dns_ch=0; sa_flash_ch=0; sa_anim_ch=0; sa_bgr_ch=0; sa_cgov_ch=0; sa_logd_ch=0
     grep -q '^DNS_MODE=' "$sfile.upd" 2>/dev/null && sa_dns_ch=1
     grep -qE '^KFB_(FLASH|SMOOTH|CONTRAST|LIGHTF|DARKEN|MODE)=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
     grep -q '^KFB_ANIM_MODE=' "$sfile.upd" 2>/dev/null && sa_anim_ch=1
     grep -q '^BG_RESTRICT=' "$sfile.upd" 2>/dev/null && sa_bgr_ch=1
     grep -q '^CPU_GOV=' "$sfile.upd" 2>/dev/null && sa_cgov_ch=1
+    grep -q '^LOGD_IDLE_STOP=' "$sfile.upd" 2>/dev/null && sa_logd_ch=1
     rm -f "$sfile" "$sfile.upd" "$sfile.conf"
     if { [ "$sa_flash_ch" = 1 ] || [ "$sa_anim_ch" = 1 ]; } && type appprof_fg >/dev/null 2>&1; then
         sa_pkg=$(cat $W/appprof.pkg 2>/dev/null)
@@ -392,7 +396,7 @@ settings_apply() {
             appprof_fg "$sa_pkg"
         fi
     fi
-    dns_before=$DNS_MODE; bgr_before=$BG_RESTRICT; cgov_before=$CPU_GOV
+    dns_before=$DNS_MODE; bgr_before=$BG_RESTRICT; cgov_before=$CPU_GOV; logd_before=$LOGD_IDLE_STOP
     settings_load
     # 新网页内核：打开开关时还没下载就在后台下（container.sh webview_dl，进度 ctl/webview.status）；生效要重启 Android
     [ "${WEBVIEW:-stock}" = alt ] && type webview_dl >/dev/null 2>&1 && webview_dl
@@ -431,6 +435,9 @@ settings_apply() {
         fi
         if { [ "$sa_bgr_ch" = 1 ] || [ "$BG_RESTRICT" != "$bgr_before" ]; } && alive $W/pid; then
             type bg_restrict_apply >/dev/null 2>&1 && ( bg_restrict_apply ) </dev/null >>$LOG 2>&1 &
+        fi
+        if { [ "$sa_logd_ch" = 1 ] || [ "$LOGD_IDLE_STOP" != "$logd_before" ]; } && alive $W/pid; then
+            type logd_idle_sync >/dev/null 2>&1 && logd_idle_sync
         fi
     fi
     t "settings applied: contrast=$KFB_CONTRAST dither=$KFB_DITHER flash=$KFB_FLASH invert=$KFB_INVERT lightf=${KFB_LIGHTF:-0} darken=${KFB_DARKEN:-0}"

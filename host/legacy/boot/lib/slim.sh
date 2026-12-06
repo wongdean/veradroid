@@ -161,3 +161,38 @@ su_hide() {
     fi
     return 0
 }
+
+# 开机完成后闲时停掉 /system/bin/logd：运行时应用的 liblog 写日志只在内存里直接返回失败，不再唤醒 logd 写环；
+# 开无线 ADB、开启 debugboot 或抓诊断包时自动拉起/保留，LOGD_IDLE_STOP=0 随时恢复。
+_logd_ctl() {
+    if type adb_sh_t >/dev/null 2>&1; then
+        adb_sh_t 10 "setprop $1 logd" >/dev/null 2>&1
+    else
+        adb_sh "setprop $1 logd" >/dev/null 2>&1
+    fi
+}
+logd_idle_sync() {
+    [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ] && return 0
+    alive $W/pid || return 0
+    _ld_want=stop
+    if [ "${LOGD_IDLE_STOP:-1}" != 1 ] \
+       || [ ! -f $W/booted ] \
+       || [ -f "${VD_DEBUGBOOT:-/mnt/base-us/veradroid/debugboot}" ] \
+       || alive $W/diagboot.pid \
+       || [ -f $W/adbfwd.id ] || [ -f $W/adb.until ] || [ -f $X/ctl/adb.on ] \
+       || [ -f $W/diag.busy ]; then
+        _ld_want=run
+    fi
+    if [ "$_ld_want" = stop ]; then
+        [ -f $W/logd.stopped ] && return 0
+        _logd_ctl ctl.stop || return 0
+        : > $W/logd.stopped
+        t "slim: logd stopped (idle; set LOGD_IDLE_STOP=0 or enable ADB to keep running)"
+    else
+        [ -f $W/logd.stopped ] || return 0
+        _logd_ctl ctl.start || return 0
+        rm -f $W/logd.stopped
+        t "slim: logd started"
+    fi
+    return 0
+}

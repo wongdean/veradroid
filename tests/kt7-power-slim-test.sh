@@ -12,10 +12,12 @@ cmp -s host/pw6/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh || fail "pw6/k49 sl
 cmp -s host/pw6/boot/lib/freeze.sh host/k49/boot/lib/freeze.sh || fail "pw6/k49 freeze.sh differ"
 for h in k49 legacy; do
     cmp -s host/pw6/boot/lib/memkeep.sh host/$h/boot/lib/memkeep.sh || fail "pw6/$h memkeep.sh differ"
+    cmp -s host/pw6/boot/lib/slim.sh host/$h/boot/lib/slim.sh || fail "pw6/$h slim.sh differ"
+    cmp -s host/pw6/boot/lib/webadmin.sh host/$h/boot/lib/webadmin.sh || fail "pw6/$h webadmin.sh differ"
 done
 for h in pw6 k49 legacy; do
     b=host/$h/boot
-    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/lib/afterboot.sh host/$h/boot/veradroid.sh $b/stop.sh; do
+    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/slim.sh $b/lib/webadmin.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/lib/afterboot.sh host/$h/boot/veradroid.sh $b/stop.sh; do
         sh -n "$f" || fail "syntax $f"
     done
     grep -q 'weread_cache_guard' "host/$h/boot/veradroid.sh" || fail "$h veradroid.sh missing weread_cache_guard"
@@ -23,12 +25,16 @@ for h in pw6 k49 legacy; do
     grep -q 'index(\$2, wr) == 1' "$b/stop.sh" || fail "$h stop.sh missing weread tmpfs unmount"
     grep -q 'usleep 800000' "$b/lib/sleep.sh" && fail "$h sleep.sh still has upstream 800ms second FULL flash (Decision 3a)"
     grep -q 'sleep\.wake_up' "$b/lib/sleep.sh" || fail "$h sleep.sh does not record sleep.wake_up"
-    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC; do
+    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC NET_CHECK_S LOGD_IDLE_STOP; do
         grep -q "^    $k=" "$b/lib/settings.sh" || fail "$h settings.sh missing default $k"
-        [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for $k"
     done
+    [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for WIFI/KSM/NET"
+    [ "$(grep -c "APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for NET_CHECK_S/LOGD_IDLE_STOP"
+    grep -q '^    NET_CHECK_S=0 ' "$b/lib/settings.sh" || fail "$h settings.sh: NET_CHECK_S should default to 0"
+    grep -q '^    LOGD_IDLE_STOP=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: LOGD_IDLE_STOP should default to 1"
     grep -q 'wifi\.idleoff' "$b/lib/cmd.sh" || fail "$h cmd.sh missing manual wifi state cleanup"
-    grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
+    grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" && grep -q 'logd\.stopped' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
+    grep -q 'logd_idle_sync' "$b/lib/watchdog.sh" && grep -q 'diag\.busy' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing logd_idle_sync/diag.busy hooks"
 done
 
 # ---- 2. KSM gating & WeRead fg OOM protect cache (memory.sh) ----
@@ -638,5 +644,169 @@ out_np=$(PATH="$BRN/bin:$PATH" W="$BRN/w" X="$BRN/x" SYS="$BRN/sys" BRN="$BRN" s
     echo "NP_FILE=$([ -f $SYS/bgrun.netpolicy ] && echo 1 || echo 0) NP_NA=$([ -f $W/bgrun.np_na ] && echo 1 || echo 0) C1=$C1 C2=$C2 APPOPS=$(cat $BRN/appops/com.tencent.weread.eink 2>/dev/null)"
 ' 2>&1) || fail "NP_UNAVAIL test crashed: $out_np"
 echo "$out_np" | grep -q '^NP_FILE=0 NP_NA=1 C1=3 C2=3 APPOPS=ignore$' || fail "NP_UNAVAIL did not cache-skip netpolicy cleanly: $out_np"
+
+# ---- 4f. NET_CHECK_S configurability + idle logd stop/restore ----
+NL=$T/nl; mkdir -p "$NL/sys" "$NL/w" "$NL/x/ctl" "$NL/vd/boot"
+NET_TEST_SIG="wlan0 11 192.168.31.44/24 192.168.31.1 192.168.31.1,"
+out_nl=$(SYS="$NL/sys" W="$NL/w" X="$NL/x" VD="$NL/vd" LOG="$NL/log" NET_UPTIME="$NL/uptime" VD_DEBUGBOOT="$NL/debugboot" NL="$NL" sh -c '
+    : > "$LOG"
+    echo "5000.00 0.00" > "$NL/uptime"
+    . host/pw6/boot/lib/settings.sh
+    . host/pw6/boot/lib/network.sh
+    . host/pw6/boot/lib/slim.sh
+
+    t() { echo "$*" >> "$LOG"; }
+    lowmem_ram() { return 1; }
+    ram_kb() { echo 1024000; }
+    epd_send() { :; }
+    rot_deg() { echo 0; }
+    rotate_apply() { :; }
+    gestures_write() { :; }
+    net_offline_sync() { :; }
+    net_sig() { cat "$NL/sig"; }
+    net_heal_kick() { echo "$1" >> "$NL/kicks"; }
+    alive() {
+        case "$1" in
+            */pid) [ -f "$NL/alive.c" ] ;;
+            */diagboot.pid) [ -f "$NL/alive.db" ] ;;
+            *) return 1 ;;
+        esac
+    }
+    adb_sh_t() {
+        _to=$1; shift
+        echo "ADB $_to $*" >> "$NL/adb.calls"
+        return 0
+    }
+    adb_sh() { echo "ADB - $*" >> "$NL/adb.calls"; return 0; }
+
+    settings_load
+    echo "DEF_NC=$NET_CHECK_S DEF_LD=$LOGD_IDLE_STOP"
+
+    # Reject invalid values, accept valid ones, publish cleanly
+    printf "NET_CHECK_S=bad!\nLOGD_IDLE_STOP=2\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "BAD_NC=$NET_CHECK_S BAD_LD=$LOGD_IDLE_STOP"
+
+    printf "NET_CHECK_S=1800\nLOGD_IDLE_STOP=0\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "SET_NC=$NET_CHECK_S SET_LD=$LOGD_IDLE_STOP"
+    grep -q "^NET_CHECK_S=1800$" "$X/settings" && grep -q "^LOGD_IDLE_STOP=0$" "$X/settings" && echo "PUB_SET=ok"
+
+    printf "NET_CHECK_S=default\nLOGD_IDLE_STOP=default\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "RST_NC=$NET_CHECK_S RST_LD=$LOGD_IDLE_STOP"
+
+    # network.sh: NET_CHECK_S=0 skips periodic probes even after 5000s, but change still triggers
+    : > "$NL/kicks"
+    echo "wlan0 11 192.168.31.44/24 192.168.31.1 192.168.31.1," > "$NL/sig"
+    touch "$W/booted"
+    echo "wlan0 11 192.168.31.44/24 192.168.31.1 192.168.31.1," > "$W/net.sig"
+    echo "0 ok" > "$W/net.last"
+    NET_CHECK_S=0 net_watch_tick
+    echo "NC0_KICKS=$(wc -l < "$NL/kicks" | tr -d " ")"
+    echo "wlan0 12 192.168.31.44/24 192.168.31.1 192.168.31.1," > "$NL/sig"
+    NET_CHECK_S=0 net_watch_tick
+    echo "CHG_KICK=$(tr "\n" "," < "$NL/kicks")"
+    : > "$NL/kicks"
+    echo "0 ok" > "$W/net.last"
+    NET_CHECK_S=1800 net_watch_tick
+    echo "NC1800_KICK=$(tr "\n" "," < "$NL/kicks")"
+
+    # logd_idle_sync: guarded by booted/debugboot/diagboot/adb/diag/frozen, single stop, restore on 0/default
+    rm -f "$W/booted" "$W/logd.stopped" "$NL/adb.calls" "$NL/alive.c" "$NL/alive.db" "$NL/debugboot"
+    : > "$NL/adb.calls"
+    logd_idle_sync; echo "NO_PID=$(wc -l < "$NL/adb.calls" | tr -d " ")"
+    touch "$NL/alive.c"
+    logd_idle_sync; echo "PRE_BOOT=$(wc -l < "$NL/adb.calls" | tr -d " ")"
+    touch "$W/booted"
+    touch "$NL/debugboot"; logd_idle_sync; rm -f "$NL/debugboot"
+    touch "$NL/alive.db"; logd_idle_sync; rm -f "$NL/alive.db"
+    touch "$W/adbfwd.id"; logd_idle_sync; rm -f "$W/adbfwd.id"
+    touch "$W/adb.until"; logd_idle_sync; rm -f "$W/adb.until"
+    touch "$W/diag.busy"; logd_idle_sync; rm -f "$W/diag.busy"
+    echo "GUARDS=$(wc -l < "$NL/adb.calls" | tr -d " ")"
+
+    touch "$W/frozen"; logd_idle_sync; rm -f "$W/frozen"
+    touch "$W/idlefz"; logd_idle_sync; rm -f "$W/idlefz"
+    echo "FROZEN_GUARDS=$(wc -l < "$NL/adb.calls" | tr -d " ")"
+
+    logd_idle_sync
+    logd_idle_sync
+    echo "STOP_CALLS=$(wc -l < "$NL/adb.calls" | tr -d " ") STOPPED=$([ -f $W/logd.stopped ] && echo 1 || echo 0)"
+    grep -q "setprop ctl.stop logd" "$NL/adb.calls" && echo "STOP_CMD=ok"
+
+    # settings_apply toggling LOGD_IDLE_STOP=0 starts logd back up immediately
+    printf "LOGD_IDLE_STOP=0\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPLY0_CALLS=$(wc -l < "$NL/adb.calls" | tr -d " ") STOPPED_AFTER_0=$([ -f $W/logd.stopped ] && echo 1 || echo 0)"
+    grep -q "setprop ctl.start logd" "$NL/adb.calls" && echo "START_CMD=ok"
+
+    # toggling back to default re-stops logd
+    printf "LOGD_IDLE_STOP=default\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPLYDEF_CALLS=$(wc -l < "$NL/adb.calls" | tr -d " ") STOPPED_AFTER_DEF=$([ -f $W/logd.stopped ] && echo 1 || echo 0)"
+' 2>&1) || fail "NET_CHECK_S / LOGD_IDLE_STOP test crashed: $out_nl"
+for pat in \
+    "DEF_NC=0 DEF_LD=1" \
+    "BAD_NC=0 BAD_LD=1" \
+    "SET_NC=1800 SET_LD=0" \
+    "PUB_SET=ok" \
+    "RST_NC=0 RST_LD=1" \
+    "NC0_KICKS=0" \
+    "CHG_KICK=change," \
+    "NC1800_KICK=periodic," \
+    "NO_PID=0" \
+    "PRE_BOOT=0" \
+    "GUARDS=0" \
+    "FROZEN_GUARDS=0" \
+    "STOP_CALLS=1 STOPPED=1" \
+    "STOP_CMD=ok" \
+    "APPLY0_CALLS=2 STOPPED_AFTER_0=0" \
+    "START_CMD=ok" \
+    "APPLYDEF_CALLS=3 STOPPED_AFTER_DEF=1"; do
+    echo "$out_nl" | grep -q "^$pat\$" || fail "NET_CHECK_S/logd assertion '$pat' failed: $out_nl"
+done
+
+# Verify wa_adbstart and diag_save restore logd cleanly when logd.stopped was set
+WA_T=$T/wa_logd; mkdir -p "$WA_T/w" "$WA_T/x/ctl" "$WA_T/sys/data/misc/adb" "$WA_T/vd" "$WA_T/sys/data/media/0/Diagnostics"
+out_wl=$(SYS="$WA_T/sys" W="$WA_T/w" X="$WA_T/x" VD="$WA_T/vd" LOG="$WA_T/log" WA_ADBB="$WA_T/adb" WAT="$WA_T" sh -c '
+    : > "$LOG"
+    mkdir -p "$WA_ADBB"
+    . host/pw6/boot/lib/webadmin.sh
+    t() { echo "$*" >> "$LOG"; }
+    touch "$W/booted" "$W/logd.stopped"
+    wa_adb_ipv6() { return 0; }
+    wa_adb_validkeys() { echo "1 QAAAAtest"; }
+    wa_adb_fwd_on() { touch "$W/adbfwd.id"; return 0; }
+    wa_adb_on() { return 0; }
+    chown() { return 0; }
+    cut() { case "$*" in */proc/uptime*) echo 5000 ;; *) command cut "$@" ;; esac; }
+    adb_sh_t() {
+        shift
+        echo "ADB_T $*" >> "$WAT/calls"
+        case "$*" in *"ro.adb.secure"*) echo 1 ;; esac
+        return 0
+    }
+    adb_sh() { echo "ADB_S $*" >> "$WAT/calls"; return 0; }
+    wa_adbstart 10 >/dev/null 2>&1
+    echo "WA_STOPPED=$([ -f $W/logd.stopped ] && echo 1 || echo 0)"
+    grep -q "setprop ctl.start logd" "$WAT/calls" && echo "WA_START=ok"
+
+    # diag_save restores stopped logd and cleans diag.busy
+    . host/pw6/boot/lib/slim.sh
+    . host/pw6/boot/lib/watchdog.sh
+    kill() { return 0; }   # stub kill -0 "$P" alive
+    adb_sh_t() { shift; echo "ADB_T $*" >> "$WAT/calls"; return 0; }
+    adb_sh() { echo "ADB_S $*" >> "$WAT/calls"; return 0; }
+    echo 999999 > "$W/pid"
+    touch "$W/logd.stopped"
+    : > "$WAT/calls"
+    diag_save >/dev/null 2>&1
+    echo "DIAG_BUSY=$([ -f $W/diag.busy ] && echo 1 || echo 0) DIAG_STOPPED=$([ -f $W/logd.stopped ] && echo 1 || echo 0)"
+    grep -q "ADB_T setprop ctl.start logd" "$WAT/calls" && echo "DIAG_START=ok"
+' 2>&1) || fail "wa_adbstart/diag_save logd restore test crashed: $out_wl"
+for pat in "WA_STOPPED=0" "WA_START=ok" "DIAG_BUSY=0 DIAG_STOPPED=0" "DIAG_START=ok"; do
+    echo "$out_wl" | grep -q "^$pat\$" || fail "wa_adbstart/diag_save assertion '$pat' failed: $out_wl"
+done
 
 echo "PASS kt7-power-slim"
