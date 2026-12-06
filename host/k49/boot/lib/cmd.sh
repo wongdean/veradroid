@@ -331,6 +331,7 @@ wifi_connect() {
         if [ "$(wifi_current)" = "$want" ] && [ "$(wifi_cm)" = CONNECTED ]; then ok=1; break; fi
     done
     if [ -n "$ok" ]; then
+        rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk
         t "wificonnect: connected after ${i}s"
         wifi_result ok=1 "essid=$hex"
     else
@@ -672,7 +673,8 @@ cmd_listen() {
                   # 装好了：后台低优先级预编译（compile.sh；packages.list 变了，扫描会找到新装的包）
                   type compile_release >/dev/null 2>&1 && compile_release
                   # 装完 / 更新完：按清单停用这个应用的后台组件（appslim.sh；新版本可能换了组件名）
-                  case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install ;; esac
+                  case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install
+                      type bg_restrict_apply >/dev/null 2>&1 && bg_restrict_apply ;; esac
                   case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch
                       type shizuku_start >/dev/null 2>&1 && shizuku_start ;; esac ) 3>&- &
             fi ;;
@@ -705,7 +707,7 @@ cmd_listen() {
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" 3>&- ;;   # bt map/swap/bridge、scan/list/bond/connect/disconnect/unbond/enable/disable（bt.sh，参数在那里校验）
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
         poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
-        wifi)    case "$a" in 0|1) wifi_set "$a"; status_write ;; esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
+        wifi)    case "$a" in 0|1) rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set "$a"; status_write ;; esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
         wifilist)    ( wifi_list ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;   # 参数在 wifi_connect 里校验（十六进制、没有控制字符）；新网络的密码另走管理请求 wifipsk
         wifiscan)    ( wifi_scan ) 3>&- & ;;

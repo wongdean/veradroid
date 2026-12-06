@@ -309,6 +309,7 @@ wifi_connect() {
         if [ "$(wifi_current)" = "$want" ] && [ "$(wifi_cm)" = CONNECTED ]; then ok=1; break; fi
     done
     if [ -n "$ok" ]; then
+        rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk
         t "wificonnect: connected after ${i}s"
         wifi_result ok=1 "essid=$hex"
     else
@@ -652,7 +653,8 @@ cmd_listen() {
                   type compile_release >/dev/null 2>&1 && compile_release
                   case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch
                       type shizuku_start >/dev/null 2>&1 && shizuku_start ;; esac
-                  case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install ;; esac ) 3>&- &
+                  case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install
+                      type bg_restrict_apply >/dev/null 2>&1 && bg_restrict_apply ;; esac ) 3>&- &
             fi ;;
         appslim) type appslim_cmd >/dev/null 2>&1 && ( appslim_cmd "$a" ) 3>&- & ;;   # appslim <包> | all | restore（appslim.sh，后台瘦身）
         saver)   type saver_cmd >/dev/null 2>&1 && ( saver_cmd "$a" ) </dev/null >/dev/null 2>&1 3>&- & ;;   # saver list | done（saver.sh）：屏保挑选页要看 veradroid/screensaver 里的图
@@ -682,7 +684,7 @@ cmd_listen() {
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" 3>&- ;;   # bt list|scan|enable|disable|bond|connect|disconnect|unbond|map|swap|bridge（bt.sh）
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
         poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
-        wifi)    case "$a" in 0|1) wifi_set "$a"; status_write ;; esac ;;
+        wifi)    case "$a" in 0|1) rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set "$a"; status_write ;; esac ;;
         wifilist)    ( wifi_list ) 3>&- & ;;
         wifiscan)    ( wifi_scan ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;

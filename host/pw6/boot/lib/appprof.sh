@@ -179,11 +179,17 @@ appprof_set() {
     ap_dpi0=$(appprof_oec_dpi "$ap_p")
     ap_dpi_all0=; [ "$ap_p" = '*' ] && appprof_oec && ap_dpi_all0=$(appprof_oec_dpi_all)
     ap_slim0=; [ "$ap_p" != '*' ] && ap_slim0=$(appprof_slimval "$ap_p")
+    ap_keep0=; [ "$ap_p" != '*' ] && type mem_knob >/dev/null 2>&1 && ap_keep0=$(mem_knob "$ap_p" KEEPALIVE)
     appprof_publish
     # 后台瘦身的选择变了（appslim.sh）：后台按新的选择停用 / 恢复这个应用的组件（"*" = 全部清掉：清单里的应用都按默认再做一遍）
     if type appslim_apply >/dev/null 2>&1; then
         if [ "$ap_p" = '*' ]; then ( appslim_all appset ) </dev/null >>$LOG 2>&1 &
         elif [ "$ap_slim0" != "$(appprof_slimval "$ap_p")" ]; then ( appslim_apply "$ap_p" appset ) </dev/null >>$LOG 2>&1 &
+        fi
+    fi
+    if type bg_restrict_apply >/dev/null 2>&1; then
+        if [ "$ap_p" = '*' ] || [ "$ap_keep0" != "$(mem_knob "$ap_p" KEEPALIVE 2>/dev/null)" ]; then
+            ( bg_restrict_apply ) </dev/null >>$LOG 2>&1 &
         fi
     fi
     # 应用进程只在启动时取密度：密度变了就停掉它（下次打开按新的密度；"*" 全部恢复默认时也对比曾改过 OEC_DPI / DENSITY 的包）

@@ -18,6 +18,9 @@ settings_defaults() {
     WIFI_NONET_OFF_MIN=0   # Kindle 持续没有可用网络（未连上 Wi-Fi / 无路由 IP）超过这么多分钟就关 Wi-Fi（已连上网从不关）；0 = 不关
     KSM=auto               # 内核同页合并（KSM）：auto（仅 < 700 MB 低内存机型开启）| on | off
     NET_OFFLINE_SYNC=1     # Kindle 断网时同步拉下容器 eth0 并暂停 slirp（省功耗），恢复连网时自动拉起；0 = 关闭
+    BG_RESTRICT=1          # 1 = 用 Android 原生 RUN_IN_BACKGROUND + Data Saver 限制非白名单第三方应用后台运行/联网（无 ANR）；0 = 恢复
+    BG_RUN_ALLOW=          # 允许后台运行的第三方应用（逗号分隔的包名；KEEPALIVE=1 / BOOT_ALLOW / 音频下载类已自动豁免）
+    CPU_GOV=auto           # Android 运行期 CPU 调速器：auto（5.x+ 内核优先 schedutil）| stock（沿用 Kindle 原厂）| schedutil | ondemand | ...
     SLIM=1                 # 系统瘦身（lib/slim.sh）：1 = 停掉用不上的系统服务，0 = 原样
     HIDE_SU=1              # 1 = 应用看不到 su（lib/slim.sh su_hide：/system/xbin/su 改名 vdsu；加固应用见到 su 就自杀），0 = 原样
     LOWMEM=auto            # 低内存模式：auto = 内存不到约 700 MB 的机型自动开，on / off = 强制开 / 关（见下面 lowmem 的说明）
@@ -58,7 +61,7 @@ settings_defaults() {
     KFB_TURNHOLD=0         # 显示（按应用设）：翻页动画合并。整页变化的第一帧先不刷，等应用的动画帧停下这么多毫秒只刷最后一帧（文石“动画时间过滤”）；
                            # 没有动画的翻页也要多等这么久，所以只给自己有翻页动画的应用设。0 = 关
     BOOST_MS=150           # 触摸加速：手指按下时把 CPU 最低频率提到最高，最后一根手指离开后这么多毫秒再放回。0 = 关
-    BOOST_KHZ=0            # 触摸加速提到的频率（kHz）；0 = 当前允许的最高频率
+    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）：auto = 约 75% 上限能效甜点档 | 0 = 当前允许的最高频率 | 具体 kHz
     IDLE_FREEZE=0          # 空闲冻结（默认关，docs/boox-host.md 实测省电有限且频繁冻解冻增加唤醒；需要可在设置里开 30/60 秒）：没人碰屏幕、画面也不变超过这么多秒就把 Android 冻住（lib/idle.sh）。0 = 关
     IDLE_WAKE=60           # 空闲冻结时每隔这么多秒解冻一次（闹钟、时钟、推送）
     IDLE_FREEZE_EXCLUDE=de.danoeh.antennapod,org.y20k.transistor,org.y20k.escapepod,com.github.ashutoshgngwr.noice,org.connectbot,com.termoneplus,com.gianlu.aria2app,org.secuso.privacyfriendlyintervaltimer,org.secuso.privacyfriendlyboardgameclock   # 音频/播客/白噪音/SSH/下载/棋钟应用在前台时默认不触发 30 秒空闲冻结
@@ -287,7 +290,7 @@ epd_send_smooth() { epd_send PACE ${KFB_PACE:-0}; epd_send CLEAN ${KFB_CLEAN:-0}
 settings_publish() {
     if type _vd_uniq >/dev/null 2>&1; then _vd_uniq sp_u; else sp_u="$$"; fi
     sp_t="$X/settings.tmp.$sp_u"
-    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_COLOR KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK UPDATE_BACKUP UPDATE_CHANNEL WEBVIEW; do eval "echo $k=\${GLOB_$k:-\$$k}"; done; echo "ACCEL_HW=$(if [ "${ACCEL_HW:-0}" = 1 ] || [ "${HAS_ACCEL:-0}" = 1 ] || [ -n "$(type input_find_accel >/dev/null 2>&1 && input_find_accel)" ]; then echo 1; else echo 0; fi)"; } > "$sp_t" \
+    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_COLOR KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK UPDATE_BACKUP UPDATE_CHANNEL WEBVIEW; do eval "echo $k=\${GLOB_$k:-\$$k}"; done; echo "ACCEL_HW=$(if [ "${ACCEL_HW:-0}" = 1 ] || [ "${HAS_ACCEL:-0}" = 1 ] || [ -n "$(type input_find_accel >/dev/null 2>&1 && input_find_accel)" ]; then echo 1; else echo 0; fi)"; } > "$sp_t" \
         && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat $W/sysfont/android 2>/dev/null)" >> "$sp_t" \
         && printf 'WEBVIEW_ALT_OK=%s\nWEBVIEW_HAVE=%s\nWEBVIEW_LIVE=%s\n' "$(lowmem_ram && echo 0 || echo 1)" "$(type webview_ok >/dev/null 2>&1 && webview_ok && echo 1 || echo 0)" "$(cat $W/webview.mode 2>/dev/null)" >> "$sp_t" \
         && mv -f "$sp_t" $X/settings \
@@ -305,7 +308,7 @@ settings_apply() {
     if [ -s "$sfile" ]; then
         sa_raw=" $(tr '\n' ' ' < "$sfile") "
         : > "$sfile.upd"
-        for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_COLOR KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK WEBVIEW; do
+        for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_COLOR KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SETTLE2 KFB_SCROLLDU KFB_IMG KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_GCN KFB_NEWWIN KFB_MONO KFB_MAXDEFER KFB_FLIPINPUT KFB_SCROLLWFM KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN KFB_HWC KFB_HZ KFB_DIM KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE RETURN_MODE LOWMEM KINDLE_UI DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP_ACT G_TWO_LONG_ACT G_TAP G_TAP_KEY WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE STORAGE_AUTO TIME_12_24 TZ_OVERRIDE BG_FREEZE SAVER_EXIT_H KFB_SAVER_TRANS GESTURE_HINT BOOST_MS BOOST_KHZ SCROLL_PX PASS_PX IDLE_FREEZE IDLE_WAKE IDLE_FREEZE_EXCLUDE USB_ASK WEBVIEW; do
             case "$sa_raw" in *" $k="*) ;; *) continue ;; esac
             v=$(sed -n "s/^$k=//p" "$sfile" | tail -1)
             [ -n "$v" ] || continue
@@ -319,6 +322,11 @@ settings_apply() {
                 KFB_AUTO_ROTATE=0|KFB_AUTO_ROTATE=1|KFB_AUTO_ROTATE=default) ;; KFB_AUTO_ROTATE=*) continue ;;
                 KSM=auto|KSM=on|KSM=off|KSM=default) ;; KSM=*) continue ;;
                 NET_OFFLINE_SYNC=0|NET_OFFLINE_SYNC=1|NET_OFFLINE_SYNC=default) ;; NET_OFFLINE_SYNC=*) continue ;;
+                BG_RESTRICT=0|BG_RESTRICT=1|BG_RESTRICT=default) ;; BG_RESTRICT=*) continue ;;
+                CPU_GOV=auto|CPU_GOV=stock|CPU_GOV=schedutil|CPU_GOV=ondemand|CPU_GOV=interactive|CPU_GOV=conservative|CPU_GOV=powersave|CPU_GOV=default) ;; CPU_GOV=*) continue ;;
+                BOOST_KHZ=auto|BOOST_KHZ=default) ;; BOOST_KHZ=*[!0-9]*) continue ;;
+                WIFI_IDLE_OFF_MIN=default|WIFI_NONET_OFF_MIN=default|WIFI_IDLE_BPS=default) ;;
+                WIFI_IDLE_OFF_MIN=*[!0-9]*|WIFI_NONET_OFF_MIN=*[!0-9]*|WIFI_IDLE_BPS=*[!0-9]*) continue ;;
             esac
             printf '%s=%s\n' "$k" "$v" >> "$sfile.upd"
         done
@@ -370,10 +378,12 @@ settings_apply() {
             t "settings: SYSTEM_FONT rejected"
         fi
     fi
-    sa_dns_ch=0; sa_flash_ch=0; sa_anim_ch=0
+    sa_dns_ch=0; sa_flash_ch=0; sa_anim_ch=0; sa_bgr_ch=0; sa_cgov_ch=0
     grep -q '^DNS_MODE=' "$sfile.upd" 2>/dev/null && sa_dns_ch=1
     grep -qE '^KFB_(FLASH|SMOOTH|CONTRAST|LIGHTF|DARKEN|MODE)=' "$sfile.upd" 2>/dev/null && sa_flash_ch=1
     grep -q '^KFB_ANIM_MODE=' "$sfile.upd" 2>/dev/null && sa_anim_ch=1
+    grep -q '^BG_RESTRICT=' "$sfile.upd" 2>/dev/null && sa_bgr_ch=1
+    grep -q '^CPU_GOV=' "$sfile.upd" 2>/dev/null && sa_cgov_ch=1
     rm -f "$sfile" "$sfile.upd" "$sfile.conf"
     if { [ "$sa_flash_ch" = 1 ] || [ "$sa_anim_ch" = 1 ]; } && type appprof_fg >/dev/null 2>&1; then
         sa_pkg=$(cat $W/appprof.pkg 2>/dev/null)
@@ -382,7 +392,7 @@ settings_apply() {
             appprof_fg "$sa_pkg"
         fi
     fi
-    dns_before=$DNS_MODE
+    dns_before=$DNS_MODE; bgr_before=$BG_RESTRICT; cgov_before=$CPU_GOV
     settings_load
     # 新网页内核：打开开关时还没下载就在后台下（container.sh webview_dl，进度 ctl/webview.status）；生效要重启 Android
     [ "${WEBVIEW:-stock}" = alt ] && type webview_dl >/dev/null 2>&1 && webview_dl
@@ -410,10 +420,20 @@ settings_apply() {
     if [ "$sa_dns_ch" = 1 ] || [ "$DNS_MODE" != "$dns_before" ]; then dns_apply; fi
     # 新键（docs/host-settings.md）：立即生效的部分
     type wifi_ps_tick >/dev/null 2>&1 && [ ! -f $W/frozen ] && wifi_ps_tick
+    [ "${WIFI_IDLE_OFF_MIN:-0}" = 0 ] && [ ! -f $W/frozen ] && type wifi_idle_wake >/dev/null 2>&1 && wifi_idle_wake
+    [ "${WIFI_NONET_OFF_MIN:-0}" = 0 ] && rm -f $W/wifi.nonet $W/wifi.nonet.chk
     type time_format_apply >/dev/null 2>&1 && alive $W/pid && time_format_apply
     type tz_sync_live >/dev/null 2>&1 && alive $W/pid && tz_sync_live      # 手动改了时区：马上告诉 Android
     [ "$APP_COMPILE" = off ] && rm -f $W/compile.queue
     [ "${BG_FREEZE:-0}" != 1 ] && type bg_thaw_all >/dev/null 2>&1 && bg_thaw_all
+    if [ ! -f $W/frozen ] && [ ! -f $W/saver_frozen ] && [ ! -f $W/idlefz ]; then
+        if [ "$sa_cgov_ch" = 1 ] || [ "$CPU_GOV" != "$cgov_before" ]; then
+            type cpu_gov_run_apply >/dev/null 2>&1 && cpu_gov_run_apply
+        fi
+        if { [ "$sa_bgr_ch" = 1 ] || [ "$BG_RESTRICT" != "$bgr_before" ]; } && alive $W/pid; then
+            type bg_restrict_apply >/dev/null 2>&1 && ( bg_restrict_apply ) </dev/null >>$LOG 2>&1 &
+        fi
+    fi
     t "settings applied: contrast=$KFB_CONTRAST dither=$KFB_DITHER flash=$KFB_FLASH invert=$KFB_INVERT lightf=${KFB_LIGHTF:-0} darken=${KFB_DARKEN:-0}"
     rotate_apply      # 旋转变了才有动作（cmd.sh）
 }
@@ -460,6 +480,29 @@ dns_apply() {
 }
 
 # 每个手势的开关写给 veradroid-input（--gconf）：它在每次触摸开始时看文件有没有变，变了就重读，立即生效
+_gw_boost_khz() {
+    case "${BOOST_KHZ:-auto}" in
+        auto) ;;
+        ''|*[!0-9]*) echo 0; return 0 ;;
+        *) echo "$BOOST_KHZ"; return 0 ;;
+    esac
+    _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
+    [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
+    _gb_max=
+    if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
+    elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
+    case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
+    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    _gb_cap=$((_gb_max * 75 / 100))
+    _gb_best=0
+    if [ -r "$_gb_dir/scaling_available_frequencies" ]; then
+        for _gb_f in $(cat "$_gb_dir/scaling_available_frequencies" 2>/dev/null); do
+            case "$_gb_f" in ''|*[!0-9]*) continue ;; esac
+            [ "$_gb_f" -le "$_gb_cap" ] && [ "$_gb_f" -gt "$_gb_best" ] && _gb_best=$_gb_f
+        done
+    fi
+    [ "$_gb_best" -gt 0 ] && echo "$_gb_best" || echo "$_gb_cap"
+}
 gestures_write() {
     eb=${G_EDGE_BACK:-1}; [ "${KFB_EDGE_BACK:-1}" = 0 ] && eb=0   # 旧设置 KFB_EDGE_BACK=0 仍然有效
     if type _vd_uniq >/dev/null 2>&1; then _vd_uniq gw_u; else gw_u="$$"; fi
@@ -469,7 +512,7 @@ gestures_write() {
       echo "G_TAP=${G_TAP:-1}"; echo "G_TAP_KEY=${G_TAP_KEY:-voldown}"
       echo "G_EDGE_THIRDS=${G_EDGE_THIRDS:-1}"; echo "G_EB_L=${G_EB_L:-appopt}"; echo "G_EB_M=${G_EB_M:-home}"; echo "G_EB_R=${G_EB_R:-back}"
       echo "G_EB_HOLD=${G_EB_HOLD:-switch}"; echo "G_EB_HOLD_MS=${G_EB_HOLD_MS:-500}"
-      echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=${BOOST_KHZ:-0}"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
+      echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=$(_gw_boost_khz)"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
       cs=; for c in TL:tl TR:tr BL:bl BR:br; do eval "a=\${G_${c%%:*}:-none}"; [ "$a" = none ] || cs="$cs${cs:+,}${c#*:}"; done
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android
       echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; echo "PT_MAP=${PAGE_KEYS_MAP:-volume}"; echo "PT_SWAP=${PAGE_KEYS_SWAP:-0}"; } > "$gw_t" \

@@ -385,6 +385,7 @@ after_boot() {
     weread_xlog_tmpfs
     lmk_tune          # 运行时参数，不持久：每次开机都要做
     type boot_block_apply >/dev/null 2>&1 && ! ab_stopping && ( boot_block_apply ) </dev/null >>$LOG 2>&1 &      # 第三方应用的开机自启（memkeep.sh，BOOT_BLOCK）
+    type bg_restrict_apply >/dev/null 2>&1 && ! ab_stopping && ( bg_restrict_apply ) </dev/null >>$LOG 2>&1 &    # 第三方应用原生后台限制（memkeep.sh，BG_RESTRICT）
     type appslim_all >/dev/null 2>&1 && ! ab_stopping && ( appslim_all boot ) </dev/null >>$LOG 2>&1 &          # 应用瘦身：清单里应用的后台组件（appslim.sh）
     trust_unlock      # 剪贴板可读（见 trust_unlock）
     # 默认桌面固定为 VeraHome（装了自带“桌面”入口的应用后，系统会让用户重新选）。cmd 走 binder，不起 JVM，约 0.1 秒。

@@ -356,6 +356,7 @@ after_boot() {
     unknown_sources_allow
     lmk_tune          # 运行时参数，不持久：每次开机都要做
     type boot_block_apply >/dev/null 2>&1 && ! ab_stopping && ( boot_block_apply ) &      # 第三方应用的开机自启（memkeep.sh，BOOT_BLOCK）
+    type bg_restrict_apply >/dev/null 2>&1 && ! ab_stopping && ( bg_restrict_apply ) </dev/null >>$LOG 2>&1 &    # 第三方应用原生后台限制（memkeep.sh，BG_RESTRICT）
     proc_limit_apply  # 机型文件的 PROC_LIMIT（memory.sh）：同样不持久
     trust_unlock      # 剪贴板可读（见 trust_unlock）
     # 默认桌面固定为 VeraHome（装了自带“桌面”入口的应用后，系统会让用户重新选）。cmd 走 binder，不起 JVM，约 0.1 秒。

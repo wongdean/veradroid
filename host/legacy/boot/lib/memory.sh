@@ -259,6 +259,7 @@ zram_on() {
     ksm_on
     cpu_boost_unwedge
     ktch_boost_sync
+    cpu_gov_run_apply
     Z=/sys/block/zram0
     if [ -e $Z/disksize ] && [ "${ZRAM_MB:-0}" -gt 0 ]; then
         # 3.0 内核（zram 是我们加载的模块，Kindle 自己没开）：按内存定大小，压缩后满载约占三分之一
@@ -305,6 +306,7 @@ zram_restore() {
     vm_tune_restore
     ksm_restore
     ktch_boost_restore
+    cpu_gov_run_restore
     swapfile_off
     [ -f $W/zram.state ] || return 0
     read sw pc < $W/zram.state
@@ -318,7 +320,8 @@ zram_restore() {
 cpu_gov_set() {
     want=$1
     [ -n "$want" ] || return 0
-    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    _cgs_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
+    for g in "$_cgs_root"/cpu*/cpufreq/scaling_governor; do
         [ -f "$g" ] || continue
         if [ ! -f $W/cpu_gov.state ]; then
             cat "$g" > $W/cpu_gov.state
@@ -329,13 +332,55 @@ cpu_gov_set() {
 }
 cpu_gov_restore() {
     [ -f $W/cpu_gov.state ] || return 0
+    _cgs_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
     prev=$(cat $W/cpu_gov.state)
-    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    for g in "$_cgs_root"/cpu*/cpufreq/scaling_governor; do
         [ -f "$g" ] || continue
         echo "$prev" > "$g" 2>/dev/null || true
     done
     rm -f $W/cpu_gov.state
     t "cpu_gov restored -> $prev"
+}
+cpu_gov_want() {
+    case "${CPU_GOV:-auto}" in
+        ''|stock|off) return 1 ;;
+        auto)
+            case "${CPU_UNAME_R:-$(uname -r 2>/dev/null)}" in
+                [5-9].*|[1-9][0-9].*) echo schedutil ;;
+                *) return 1 ;;
+            esac ;;
+        *) echo "$CPU_GOV" ;;
+    esac
+}
+cpu_gov_run_apply() {
+    want=$(cpu_gov_want) || { cpu_gov_run_restore; return 0; }
+    _cgr_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
+    _cgr_set=0
+    for g in "$_cgr_root"/cpu*/cpufreq/scaling_governor; do
+        [ -w "$g" ] || continue
+        grep -qw "$want" "${g%/*}/scaling_available_governors" 2>/dev/null || {
+            [ "${CPU_GOV:-auto}" = auto ] || t "cpu: governor $want not available"
+            return 0
+        }
+        [ -f "$W/cpu_gov_run.state" ] || cat "$g" > "$W/cpu_gov_run.state" 2>/dev/null
+        _cgr_cur=; read -r _cgr_cur < "$g" 2>/dev/null
+        [ "$_cgr_cur" = "$want" ] || { echo "$want" > "$g" 2>/dev/null && _cgr_set=1; }
+    done
+    [ "$_cgr_set" = 1 ] && t "cpu: governor -> $want (was $(cat "$W/cpu_gov_run.state" 2>/dev/null))"
+    return 0
+}
+cpu_gov_run_restore() {
+    [ -f "$W/cpu_gov_run.state" ] || return 0
+    _cgr_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
+    prev=$(cat "$W/cpu_gov_run.state" 2>/dev/null)
+    if [ -n "$prev" ]; then
+        for g in "$_cgr_root"/cpu*/cpufreq/scaling_governor; do
+            [ -w "$g" ] && echo "$prev" > "$g" 2>/dev/null || true
+        done
+    fi
+    rm -f "$W/cpu_gov_run.state" "$W/cpu_gov.state"
+    [ -n "$prev" ] && t "cpu: governor restored -> $prev"
+    return 0
 }
 
 SYS_BOOST_NODE=${SYS_BOOST_NODE:-/sys/power/lab126_system_boost}
@@ -347,7 +392,9 @@ cpu_boost_unwedge() {
     while [ "$_cb_i" -lt 4 ]; do
         _cb_v=
         read -r _cb_v < "$SYS_BOOST_NODE" 2>/dev/null || break
-        case "$_cb_v" in *"= 0"|0|'') break ;; esac
+        # Stop for zero, negative (<= 0 when Kindle releases boost after boot), or non-numeric state (like "disable").
+        _cb_cnt=${_cb_v##*[ =]}
+        case "$_cb_cnt" in ''|0|-*|*[!0-9]*) break ;; esac
         [ "$_cb_v" != "$_cb_prev" ] || break
         [ -n "$_cb_first" ] || _cb_first=$_cb_v
         _cb_prev=$_cb_v
@@ -569,15 +616,6 @@ tune_apply() {
         [ -f $W/vm.$k.state ] || cat $f > $W/vm.$k.state
         echo "$v" > $f 2>/dev/null && t "vm: $k=$v (was $(cat $W/vm.$k.state))"
     done
-    if [ -n "$CPU_GOV" ]; then
-        for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-            [ -f "$g" ] || continue
-            grep -qw "$CPU_GOV" ${g%/*}/scaling_available_governors 2>/dev/null || { t "cpu: governor $CPU_GOV not available"; break; }
-            [ -f $W/cpu_gov_run.state ] || cat "$g" > $W/cpu_gov_run.state
-            echo "$CPU_GOV" > "$g" 2>/dev/null
-        done
-        [ -f $W/cpu_gov_run.state ] && t "cpu: governor $CPU_GOV (was $(cat $W/cpu_gov_run.state))"
-    fi
     f=$R/system/build.prop
     case "$LCD_DENSITY" in
         ''|*[!0-9]*) ;;
@@ -610,11 +648,6 @@ tune_restore() {
         cat $W/vm.$k.state > /proc/sys/vm/$k 2>/dev/null
         rm -f $W/vm.$k.state
     done
-    if [ -f $W/cpu_gov_run.state ]; then
-        prev=$(cat $W/cpu_gov_run.state)
-        for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -f "$g" ] && echo "$prev" > "$g" 2>/dev/null; done
-        rm -f $W/cpu_gov_run.state $W/cpu_gov.state
-    fi
     return 0
 }
 # 翻页键的键位表（Android 先按设备名找 /system/usr/keylayout/<名字>.kl，找不到才用 Generic.kl）。只写两个翻页键：

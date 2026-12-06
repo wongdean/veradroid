@@ -23,9 +23,11 @@ for h in pw6 k49 legacy; do
     grep -q 'index(\$2, wr) == 1' "$b/stop.sh" || fail "$h stop.sh missing weread tmpfs unmount"
     grep -q 'usleep 800000' "$b/lib/sleep.sh" && fail "$h sleep.sh still has upstream 800ms second FULL flash (Decision 3a)"
     grep -q 'sleep\.wake_up' "$b/lib/sleep.sh" || fail "$h sleep.sh does not record sleep.wake_up"
-    for k in WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC; do
+    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC; do
         grep -q "^    $k=" "$b/lib/settings.sh" || fail "$h settings.sh missing default $k"
+        [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for $k"
     done
+    grep -q 'wifi\.idleoff' "$b/lib/cmd.sh" || fail "$h cmd.sh missing manual wifi state cleanup"
     grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
 done
 
@@ -168,6 +170,71 @@ echo "$out_wifi" | grep -q '^RECONN_CLR=0$' || fail "reconnect did not reset wif
 echo "$out_wifi" | grep -q '^BEFORE60=0$' || fail "wifi turned off at 3599s after reconnect: $out_wifi"
 echo "$out_wifi" | grep -q '^AFTER60=SET 0;$' || fail "wifi did not turn off at 3600s continuous none: $out_wifi"
 
+# ---- 5. wifi_idle_tick SSH/ADB/wifi_state guards & settings wiring ----
+MI=$T/mi; mkdir -p "$MI/net/wlan0/statistics"
+echo "100" > "$MI/net/wlan0/statistics/rx_bytes"
+echo "100" > "$MI/net/wlan0/statistics/tx_bytes"
+echo "1000.00 0" > "$T/iup"
+cat > "$T/itcp" <<'TCP'
+  sl  local_address rem_address   st
+   0: 00000000:08AE 00000000:0000 0A
+   1: 0100007F:08AE 0100007F:C001 01
+TCP
+echo "0: 00000000000000000000000000000000:08AE 00000000000000000000000000000000:0000 0A" > "$T/itcp6"
+out_idle=$(W="$MI" T="$T" WIFI_UPTIME="$T/iup" WIFI_SYS_NET="$MI/net" WIFI_PROC_NET_TCP="$T/itcp" WIFI_PROC_NET_TCP6="$T/itcp6" sh -c '
+    t() { echo "$*" >> $W/log; }
+    wifi_dev() { echo wlan0; }
+    wifi_state() { cat $W/wstate 2>/dev/null || echo 1; }
+    wifi_set() { echo "SET $1" >> $W/wset; echo "$1" > $W/wstate; return 0; }
+    echo 1 > $W/wstate; : > $W/wset
+    . host/pw6/boot/lib/memkeep.sh
+    WIFI_NONET_OFF_MIN=0; WIFI_IDLE_OFF_MIN=5; WIFI_IDLE_BPS=512
+    # LISTEN (0A) and loopback ESTABLISHED (0100007F) must NOT block idle off
+    wifi_idle_tick
+    echo "1301.00 0" > "$T/iup"; wifi_idle_tick
+    echo "IDLE_OFF=$(tr "\n" ";" < $W/wset) MARK=$([ -f $W/wifi.idleoff ] && echo 1 || echo 0)"
+    # App switch wakes Wi-Fi back up
+    mem_fg com.tencent.weread.eink
+    echo "WAKE=$(tail -n 1 $W/wset) MARK2=$([ -f $W/wifi.idleoff ] && echo 1 || echo 0)"
+    # Active non-loopback SSH session on 2222 (08AE, st=01) blocks idle off & resets countdown
+    wifi_idle_tick
+    echo "   2: 2C1FA8C0:08AE 201FA8C0:C5C1 01" >> "$T/itcp"
+    echo "1700.00 0" > "$T/iup"; : > $W/wset; wifi_idle_tick
+    echo "SSH_HOLD=$(wc -l < $W/wset | tr -d " ") FILE_SSH=$([ -f $W/wifi.idle ] && echo 1 || echo 0)"
+    # Remove SSH session + set adbfwd.id -> adbfwd.id also holds Wi-Fi
+    sed -i.bak "/2C1FA8C0:08AE/d" "$T/itcp" 2>/dev/null || grep -v "2C1FA8C0:08AE" "$T/itcp" > "$T/itcp.n" && mv -f "$T/itcp.n" "$T/itcp"
+    : > $W/adbfwd.id; wifi_idle_tick
+    echo "2100.00 0" > "$T/iup"; wifi_idle_tick
+    echo "ADB_HOLD=$(wc -l < $W/wset | tr -d " ")"
+    rm -f $W/adbfwd.id
+    # If wifi_state is already 0 manually, idle tick must NOT create wifi.idleoff
+    echo 0 > $W/wstate
+    echo "2200.00 0" > "$T/iup"; wifi_idle_tick
+    echo "2600.00 0" > "$T/iup"; wifi_idle_tick
+    echo "MAN_OFF=$(wc -l < $W/wset | tr -d " ") MAN_MARK=$([ -f $W/wifi.idleoff ] && echo 1 || echo 0)"
+' 2>&1) || fail "wifi_idle_tick test crashed: $out_idle"
+echo "$out_idle" | grep -q '^IDLE_OFF=SET 0; MARK=1$' || fail "wifi_idle_tick did not turn off after 5m idle: $out_idle"
+echo "$out_idle" | grep -q '^WAKE=SET 1 MARK2=0$' || fail "mem_fg did not wake wifi after idle off: $out_idle"
+echo "$out_idle" | grep -q '^SSH_HOLD=0 FILE_SSH=0$' || fail "active SSH session did not protect Wi-Fi from idle off: $out_idle"
+echo "$out_idle" | grep -q '^ADB_HOLD=0$' || fail "adbfwd.id did not protect Wi-Fi from idle off: $out_idle"
+echo "$out_idle" | grep -q '^MAN_OFF=0 MAN_MARK=0$' || fail "wifi_idle_tick created wifi.idleoff while wifi_state=0: $out_idle"
+
+mkdir -p "$T/set/sys" "$T/set/w/kfb/ctl" "$T/set/w/kfb/home"
+out_ws=$(SYS="$T/set/sys" W="$T/set/w" X="$T/set/w/kfb" sh -c '
+    t() { echo "$*"; }; epd_send() { :; }; rot_deg() { echo 0; }
+    . host/pw6/boot/lib/settings.sh
+    settings_load
+    printf "WIFI_IDLE_OFF_MIN=5\nWIFI_NONET_OFF_MIN=15\nWIFI_IDLE_BPS=bad!\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    printf "WIFI_NONET_OFF_MIN=bad!\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "CONF=$(tr "\n" ";" < $SYS/settings.conf)"
+    echo "PUB=$(grep -E "^WIFI_(IDLE|NONET)" $X/settings | tr "\n" ";")"
+' 2>&1) || fail "settings wifi wiring test crashed: $out_ws"
+echo "$out_ws" | grep -q 'WIFI_IDLE_OFF_MIN=5;' && echo "$out_ws" | grep -q 'WIFI_NONET_OFF_MIN=15;' || fail "settings_apply did not save numeric WIFI_* values: $out_ws"
+echo "$out_ws" | grep -q 'bad!' && fail "settings_apply accepted invalid WIFI_* value: $out_ws"
+echo "$out_ws" | grep -q 'PUB=.*WIFI_IDLE_OFF_MIN=5;.*WIFI_IDLE_BPS=512;.*WIFI_NONET_OFF_MIN=15;' || fail "settings_publish missing WIFI_IDLE values: $out_ws"
+
 # ---- 6. WeRead cache guard (>60MB -> <=40MB, never touches DBs/books) ----
 WCG=$T/wcg
 mkdir -p "$WCG/sys/data/data/com.tencent.weread.eink/cache/dataImage" \
@@ -224,12 +291,20 @@ out_bst=$(W="$T/boost/w" SYS_BOOST_NODE="$T/boost/sysboost" KTCH_DIR="$T/boost/k
     echo "SYS1=$(cat $SYS_BOOST_NODE)"
     printf "system boot ref cnt = 0\n" > "$SYS_BOOST_NODE"
     cpu_boost_unwedge
+    printf "system boot ref cnt = -1\n" > "$SYS_BOOST_NODE"
+    cpu_boost_unwedge
+    echo "NEG1=$(cat $SYS_BOOST_NODE)"
+    printf "system boot ref cnt = -377\n" > "$SYS_BOOST_NODE"
+    cpu_boost_unwedge
+    echo "NEG377=$(cat $SYS_BOOST_NODE)"
     BOOST_MS=150; ktch_boost_sync
     echo "TB1=$(cat $KTCH_DIR/tb_enable) ORIG=$(cat $W/ktch_tb.orig 2>/dev/null)"
     ktch_boost_restore
     echo "RESTORE=$(cat $KTCH_DIR/tb_enable) LEFT=$([ -f $W/ktch_tb.orig ] && echo 1 || echo 0)"
 ' 2>&1) || fail "boost test crashed: $out_bst"
 echo "$out_bst" | grep -q '^SYS1=disable$' || fail "cpu_boost_unwedge did not write disable: $out_bst"
+echo "$out_bst" | grep -q '^NEG1=system boot ref cnt = -1$' || fail "cpu_boost_unwedge touched negative refcnt -1: $out_bst"
+echo "$out_bst" | grep -q '^NEG377=system boot ref cnt = -377$' || fail "cpu_boost_unwedge touched negative refcnt -377: $out_bst"
 echo "$out_bst" | grep -q '^TB1=0 ORIG=1$' || fail "ktch_boost_sync did not disable tb_enable and save orig: $out_bst"
 echo "$out_bst" | grep -q '^RESTORE=1 LEFT=0$' || fail "ktch_boost_restore did not restore tb_enable: $out_bst"
 for h in pw6 k49 legacy; do
@@ -302,5 +377,184 @@ out_ap7=$(VD="$AP7/vd" SYS="$AP7/sys" W="$AP7/w" X="$AP7/w/kfb" sh -c '
     echo "WRAP=$(tr "\n" ";" < $SYS/settings.app 2>/dev/null)"
 ' 2>&1) || fail "appprof global protection test crashed: $out_ap7"
 echo "$out_ap7" | grep -q '^WRAP=$' || fail "appprof built-in rule overwrote global KFB_SMOOTH/KFB_FLASH: $out_ap7"
+
+echo "$out_ap7" | grep -q '^WRAP=$' || fail "appprof global protection test crashed: $out_ap7"
+
+# ---- 4. Tier-1 optimizations: parity, BG_RESTRICT, CPU_GOV/BOOST_KHZ, cpuctl, sleep/watchdog polling ----
+for h in k49 legacy; do
+    cmp -s host/pw6/boot/lib/appslim.sh host/$h/boot/lib/appslim.sh || fail "pw6/$h appslim.sh differ"
+    cmp -s host/pw6/boot/lib/appprof.sh host/$h/boot/lib/appprof.sh || fail "pw6/$h appprof.sh differ"
+done
+for h in pw6 k49 legacy; do
+    b=host/$h/boot
+    for f in $b/lib/appslim.sh $b/lib/appprof.sh $b/lib/cmd.sh; do
+        sh -n "$f" || fail "syntax $f"
+    done
+    for k in BG_RESTRICT CPU_GOV; do
+        grep -q "^    $k=" "$b/lib/settings.sh" || fail "$h settings.sh missing default $k"
+        [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC BG_RESTRICT CPU_GOV APP_COMPILE" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for $k"
+    done
+    grep -q '^    BOOST_KHZ=auto ' "$b/lib/settings.sh" || fail "$h settings.sh BOOST_KHZ default not auto"
+    grep -q 'bg_restrict_apply' "$b/lib/afterboot.sh" || fail "$h afterboot.sh missing bg_restrict_apply"
+    grep -q 'bg_restrict_apply' "$b/lib/cmd.sh" || fail "$h cmd.sh missing bg_restrict_apply"
+    grep -q 'cpu_gov_run_apply' "$b/lib/memory.sh" && grep -q 'cpu_gov_run_restore' "$b/lib/memory.sh" || fail "$h memory.sh missing cpu_gov_run hooks"
+    grep -q 'cpu_gov_run_restore' "$b/stop.sh" && grep -q 'cpuctl_cleanup' "$b/stop.sh" || fail "$h stop.sh missing --stale cpu/cpuctl cleanup"
+    grep -q 'bg_cpu_tick' "$b/lib/watchdog.sh" && grep -q 'wd_sleep_for' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing wd_sleep_for/bg_cpu_tick"
+    grep -q 'SLEEP_RESUB:-180' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_FAST_N:-20' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_SLOW_S:-5' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tiered poll backoff"
+done
+
+# 4a. BG_RESTRICT with real outer `sh -c "export ...; $*"` wrapper + stateful mock `cmd` binary
+BR=$T/br; mkdir -p "$BR/bin" "$BR/sys/data/system" "$BR/w" "$BR/x" "$BR/appops" "$BR/np"
+cat > "$BR/sys/data/system/packages.list" <<'PKGL'
+com.veradroid.home 10001 0 /data/data/com.veradroid.home default
+com.veradroid.ime 10002 0 /data/data/com.veradroid.ime default
+com.tencent.weread.eink 10010 0 /data/data/com.tencent.weread.eink default
+com.dragon.read 10011 0 /data/data/com.dragon.read default
+com.keep.app 10012 0 /data/data/com.keep.app default
+com.preignored.app 10013 0 /data/data/com.preignored.app default
+com.ichi2.anki 10014 0 /data/data/com.ichi2.anki default
+PKGL
+echo "ignore" > "$BR/appops/com.preignored.app"
+echo "disabled" > "$BR/np/rb"
+printf 'com.keep.app u KEEPALIVE=1\n' > "$BR/x/appprof"
+cat > "$BR/bin/cmd" <<EOF
+#!/bin/sh
+sub=\$1; shift
+case "\$sub" in
+    appops)
+        op=\$1; pkg=\$2
+        case "\$op" in
+            get)
+                v=\$(cat "$BR/appops/\$pkg" 2>/dev/null)
+                if [ -n "\$v" ]; then echo "RUN_IN_BACKGROUND: \$v"; else echo "No operations."; fi ;;
+            set)
+                echo "\$4" > "$BR/appops/\$pkg" ;;
+        esac ;;
+    netpolicy)
+        op=\$1; shift
+        case "\$op:\$1" in
+            get:restrict-background) echo "Restrict background status is \$(cat "$BR/np/rb")" ;;
+            set:restrict-background) [ "\$2" = true ] && echo enabled > "$BR/np/rb" || echo disabled > "$BR/np/rb" ;;
+            add:restrict-background-whitelist) : > "$BR/np/wl.\$2" ;;
+            remove:restrict-background-whitelist) rm -f "$BR/np/wl.\$2" ;;
+        esac ;;
+esac
+EOF
+chmod +x "$BR/bin/cmd"
+out_br=$(PATH="$BR/bin:$PATH" W="$BR/w" X="$BR/x" SYS="$BR/sys" BR_DB="$BR" sh -c '
+    t() { echo "$*"; }
+    appprof_valid_pkg() { case "$1" in ""|*[!A-Za-z0-9._]*) return 1 ;; esac; }
+    adb_sh() {
+        case "$1" in
+            "pm list packages -3")
+                printf "package:%s\n" com.tencent.weread.eink com.dragon.read com.keep.app com.preignored.app com.ichi2.anki ;;
+            *) /bin/sh -c "export PATH=\"$PATH\"; $*" ;;
+        esac
+    }
+    . host/pw6/boot/lib/memkeep.sh
+    BG_RESTRICT=1; bg_restrict_apply >/dev/null
+    echo "PASS1_WR=$(cat $BR_DB/appops/com.tencent.weread.eink 2>/dev/null) DR=$(cat $BR_DB/appops/com.dragon.read 2>/dev/null) KP=$(cat $BR_DB/appops/com.keep.app 2>/dev/null) PRE=$(cat $BR_DB/appops/com.preignored.app 2>/dev/null) NP=$(cat $BR_DB/np/rb)"
+    echo "LIST1=$(sort $SYS/bgrun.list | tr "\n" ",")"
+    echo "WL1=$(ls $BR_DB/np/wl.* 2>/dev/null | sed "s#.*/wl\.##" | sort | tr "\n" ",")"
+    printf "com.keep.app u KEEPALIVE=1\ncom.dragon.read u KEEPALIVE=1\n" > $X/appprof
+    bg_restrict_apply >/dev/null
+    echo "PASS2_DR=$(cat $BR_DB/appops/com.dragon.read 2>/dev/null) LIST2=$(sort $SYS/bgrun.list | tr "\n" ",") WL10011=$([ -f $BR_DB/np/wl.10011 ] && echo 1 || echo 0)"
+    BG_RESTRICT=0; bg_restrict_apply >/dev/null
+    echo "RESTORE_WR=$(cat $BR_DB/appops/com.tencent.weread.eink 2>/dev/null) PRE=$(cat $BR_DB/appops/com.preignored.app 2>/dev/null) NP=$(cat $BR_DB/np/rb) LIST_GONE=$([ -f $SYS/bgrun.list ] && echo 0 || echo 1)"
+' 2>&1) || fail "BG_RESTRICT test crashed: $out_br"
+echo "$out_br" | grep -q '^PASS1_WR=ignore DR=ignore KP= PRE=ignore NP=enabled$' || fail "BG_RESTRICT pass1 wrong: $out_br"
+echo "$out_br" | grep -q '^LIST1=com.dragon.read,com.tencent.weread.eink,$' || fail "BG_RESTRICT pass1 list wrong: $out_br"
+echo "$out_br" | grep -q '^WL1=10001,10002,10012,10014,$' || fail "BG_RESTRICT pass1 whitelist wrong: $out_br"
+echo "$out_br" | grep -q '^PASS2_DR=allow LIST2=com.tencent.weread.eink, WL10011=1$' || fail "BG_RESTRICT KEEPALIVE exempt failed: $out_br"
+echo "$out_br" | grep -q '^RESTORE_WR=allow PRE=ignore NP=disabled LIST_GONE=1$' || fail "BG_RESTRICT restore failed: $out_br"
+
+# 4b. CPU_GOV (5.x schedutil + freeze/thaw/stop lifecycle) and BOOST_KHZ=auto
+CGV=$T/cgv; mkdir -p "$CGV/sys/cpu0/cpufreq" "$CGV/sys/cpu1/cpufreq" "$CGV/w"
+for c in 0 1; do
+    echo "ondemand userspace powersave schedutil" > "$CGV/sys/cpu$c/cpufreq/scaling_available_frequencies"
+    echo "ondemand userspace powersave schedutil" > "$CGV/sys/cpu$c/cpufreq/scaling_available_governors"
+    echo "600000 1000000 1400000 1800000 2000000" > "$CGV/sys/cpu$c/cpufreq/scaling_available_frequencies"
+    echo 2000000 > "$CGV/sys/cpu$c/cpufreq/cpuinfo_max_freq"
+    echo ondemand > "$CGV/sys/cpu$c/cpufreq/scaling_governor"
+done
+out_cgv=$(W="$CGV/w" X="$CGV/w" SYS="$CGV/w" CPUFREQ_ROOT="$CGV/sys" CPUFREQ_SYS="$CGV/sys/cpu0/cpufreq" sh -c '
+    t() { :; }; lowmem_ram() { return 1; }
+    . host/pw6/boot/lib/memory.sh
+    . host/pw6/boot/lib/settings.sh
+    CPU_UNAME_R=4.9.77-lab126; CPU_GOV=auto; cpu_gov_run_apply
+    echo "K49=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    CPU_UNAME_R=5.15.41-lab126; CPU_GOV=auto; cpu_gov_run_apply
+    echo "K515=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor),$(cat $CPUFREQ_ROOT/cpu1/cpufreq/scaling_governor)"
+    cpu_gov_set powersave
+    echo "FZ=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    cpu_gov_restore
+    echo "THAW=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    cpu_gov_run_restore
+    echo "STOP=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) LEFT=$([ -f $W/cpu_gov_run.state ] || [ -f $W/cpu_gov.state ] && echo 1 || echo 0)"
+    BOOST_KHZ=auto; echo "B_AUTO=$(_gw_boost_khz)"
+    BOOST_KHZ=0; echo "B_ZERO=$(_gw_boost_khz)"
+    BOOST_KHZ=1000000; echo "B_EXACT=$(_gw_boost_khz)"
+    echo 1000000 > "$CPUFREQ_SYS/cpuinfo_max_freq"; echo "600000 800000 1000000" > "$CPUFREQ_SYS/scaling_available_frequencies"
+    BOOST_KHZ=auto; echo "B_SMALL=$(_gw_boost_khz)"
+' 2>&1) || fail "CPU_GOV/BOOST_KHZ test crashed: $out_cgv"
+echo "$out_cgv" | grep -q '^K49=ondemand$' || fail "CPU_GOV=auto changed 4.9 governor: $out_cgv"
+echo "$out_cgv" | grep -q '^K515=schedutil,schedutil$' || fail "CPU_GOV=auto did not set schedutil on 5.15: $out_cgv"
+echo "$out_cgv" | grep -q '^FZ=powersave$' || fail "cpu_gov_set powersave failed: $out_cgv"
+echo "$out_cgv" | grep -q '^THAW=schedutil$' || fail "cpu_gov_restore lost schedutil: $out_cgv"
+echo "$out_cgv" | grep -q '^STOP=ondemand LEFT=0$' || fail "cpu_gov_run_restore failed: $out_cgv"
+echo "$out_cgv" | grep -q '^B_AUTO=1400000$' || fail "BOOST_KHZ=auto did not pick 75pct OPP 1400000: $out_cgv"
+echo "$out_cgv" | grep -q '^B_ZERO=0$' || fail "BOOST_KHZ=0 broken: $out_cgv"
+echo "$out_cgv" | grep -q '^B_EXACT=1000000$' || fail "BOOST_KHZ=1000000 broken: $out_cgv"
+echo "$out_cgv" | grep -q '^B_SMALL=0$' || fail "BOOST_KHZ=auto throttled small <=1.2GHz SoC: $out_cgv"
+
+# 4c. cpuctl (cpu.shares) cgroup throttle / promote / cleanup
+CP=$T/cp; mkdir -p "$CP/cg" "$CP/w" "$CP/sys"
+: > "$CP/cg/cgroup.procs"; : > "$CP/cg/tasks"
+# mkdir hook not needed for vd_bg files if pre-populated, or create pre-populated vd_bg dir + shares file!
+mkdir -p "$CP/cg/vd_bg"
+: > "$CP/cg/vd_bg/cpu.shares"; : > "$CP/cg/vd_bg/cgroup.procs"; : > "$CP/cg/vd_bg/tasks"
+printf 'cgroup %s cgroup rw,cpu,cpuacct 0 0\n' "$CP/cg" > "$CP/mounts"
+printf '100.00 0\n' > "$CP/up"
+out_cp=$(CP="$CP" W="$CP/w" SYS="$CP/sys" CPU_PROC_MOUNTS="$CP/mounts" WIFI_UPTIME="$CP/up" sh -c '
+    t() { :; }
+    appprof_valid_pkg() { case "$1" in ""|*[!A-Za-z0-9._]*) return 1 ;; esac; }
+    . host/pw6/boot/lib/memkeep.sh
+    bg_pkg_pids() { case "$1" in com.read.app) echo 701 ;; com.prot.app) echo 703 ;; esac; }
+    bg_pids_protected() { [ "$1" = "703" ]; }
+    date() { echo 1000; }
+    mem_fg com.read.app; mem_fg com.prot.app; mem_fg home
+    bg_cpu_tick
+    echo "SHARES=$(cat $CP/cg/vd_bg/cpu.shares) BG=$(tr "\n" "," < $CP/cg/vd_bg/cgroup.procs)"
+    echo 701 > "$CP/cg/vd_bg/tasks"
+    mem_fg com.read.app
+    echo "PROMOTE=$(tr "\n" "," < $CP/cg/cgroup.procs)"
+    mem_keep_off
+    echo "CLEAN=$([ -f $W/cpuctl.bg ] && echo 1 || echo 0) RMTASKS=$(tr "\n" "," < $CP/cg/tasks)"
+' 2>&1) || fail "cpuctl test crashed: $out_cp"
+echo "$out_cp" | grep -q '^SHARES=128 BG=701,$' || fail "bg_cpu_tick wrong shares or pids: $out_cp"
+echo "$out_cp" | grep -q '^PROMOTE=701,$' || fail "bg_cpu_promote did not promote fg pids: $out_cp"
+echo "$out_cp" | grep -q '^CLEAN=0 RMTASKS=701,$' || fail "mem_keep_off did not clean cpuctl state: $out_cp"
+
+# 4d. watchdog calm-reading adaptive sleep
+WD=$T/wd; mkdir -p "$WD/w" "$WD/x/ctl" "$WD/x/home"
+: > "$WD/w/booted"
+out_wd=$(W="$WD/w" X="$WD/x" sh -c '
+    . host/pw6/boot/lib/watchdog.sh
+    echo "NO_TOUCH=$(wd_sleep_for)"
+    touch "$X/lasttouch"
+    echo "ACTIVE=$(wd_sleep_for)"
+    stat() { case "$*" in *lasttouch*) echo 100 ;; *) echo 190 ;; esac; }
+    date() { echo 200; }
+    echo "CALM=$(wd_sleep_for)"
+    : > "$W/fwd.id"
+    echo "FWD=$(wd_sleep_for)"
+    rm -f "$W/fwd.id"; : > "$W/saver_frozen"
+    echo "SAVER=$(wd_sleep_for)"
+' 2>&1) || fail "watchdog wd_sleep_for test crashed: $out_wd"
+echo "$out_wd" | grep -q '^NO_TOUCH=20$' || fail "wd_sleep_for missing lasttouch should stay 20: $out_wd"
+echo "$out_wd" | grep -q '^ACTIVE=20$' || fail "wd_sleep_for active touch should be 20: $out_wd"
+echo "$out_wd" | grep -q '^CALM=45$' || fail "wd_sleep_for calm idle did not back off to 45: $out_wd"
+echo "$out_wd" | grep -q '^FWD=20$' || fail "wd_sleep_for fwd.id should be 20: $out_wd"
+echo "$out_wd" | grep -q '^SAVER=120$' || fail "wd_sleep_for saver_frozen should be 120: $out_wd"
 
 echo "PASS kt7-power-slim"

@@ -125,8 +125,102 @@ mem_keep_tick() {
     done
     return 0
 }
-# 停止时：先解冻所有被冻结的后台应用，再删掉 cgroup（Android 的进程都已经退出，空的才删得掉）
-mem_keep_off() { bg_thaw_all; [ -d $MEMKEEP_CG ] && rmdir $MEMKEEP_CG 2>/dev/null; return 0; }
+# 停止时：先解冻所有被冻结的后台应用，清理 CPU/内存 cgroup（Android 的进程都已经退出，空的才删得掉）
+mem_keep_off() { bg_thaw_all; cpuctl_cleanup; [ -d $MEMKEEP_CG ] && rmdir $MEMKEEP_CG 2>/dev/null; return 0; }
+
+# ---- CPU cgroup 后台限额（cpu.shares=128）：隔离非豁免三方后台，不饿死 Binder/TIME_TICK ----
+cpuctl_setup() {
+    [ -f "$W/cpuctl.bg" ] && return 0
+    _cs_rt=$(awk '$3 == "cgroup" && ("," $4 ",") ~ /,cpu,/ { print $2; exit }' "${CPU_PROC_MOUNTS:-/proc/mounts}" 2>/dev/null)
+    if [ -z "$_cs_rt" ]; then
+        if awk '$1 == "cpu" && $4 == 1 { ok = 1 } END { exit !ok }' "${CPU_CGROUPS_PROC:-/proc/cgroups}" 2>/dev/null; then
+            _cs_rt="$W/cpuctl"
+            if mkdir -p "$_cs_rt" 2>/dev/null && mount -t cgroup -o cpu cpu "$_cs_rt" 2>/dev/null; then
+                : > "$W/cpuctl.mounted"
+            else
+                rmdir "$_cs_rt" 2>/dev/null || true
+                _cs_rt=
+            fi
+        fi
+    fi
+    if [ -n "$_cs_rt" ] && mkdir -p "$_cs_rt/vd_bg" 2>/dev/null &&
+       [ -w "$_cs_rt/vd_bg/cpu.shares" ] &&
+       echo "${CPU_BG_SHARES:-128}" > "$_cs_rt/vd_bg/cpu.shares" 2>/dev/null; then
+        echo "$_cs_rt" > "$W/cpuctl.root"
+        echo "$_cs_rt/vd_bg" > "$W/cpuctl.bg"
+        t "cpuctl: bg group $_cs_rt/vd_bg (cpu.shares=${CPU_BG_SHARES:-128})"
+    else
+        [ -n "$_cs_rt" ] && rmdir "$_cs_rt/vd_bg" 2>/dev/null || true
+        if [ -f "$W/cpuctl.mounted" ]; then
+            umount "$W/cpuctl" 2>/dev/null || umount -l "$W/cpuctl" 2>/dev/null || true
+            rmdir "$W/cpuctl" 2>/dev/null || true
+            rm -f "$W/cpuctl.mounted"
+        fi
+        echo none > "$W/cpuctl.bg"
+    fi
+    return 0
+}
+cpuctl_cleanup() {
+    if [ -r "$W/cpuctl.bg" ] && [ -r "$W/cpuctl.root" ]; then
+        read -r _cc_bg < "$W/cpuctl.bg" 2>/dev/null
+        read -r _cc_rt < "$W/cpuctl.root" 2>/dev/null
+        if [ -n "$_cc_bg" ] && [ "$_cc_bg" != none ] && [ -d "$_cc_bg" ]; then
+            if [ -r "$_cc_bg/tasks" ] && [ -w "$_cc_rt/tasks" ]; then
+                for _cc_t in $(cat "$_cc_bg/tasks" 2>/dev/null); do echo "$_cc_t" > "$_cc_rt/tasks" 2>/dev/null || true; done
+            fi
+            rmdir "$_cc_bg" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$W/cpuctl.mounted" ]; then
+        umount "$W/cpuctl" 2>/dev/null || umount -l "$W/cpuctl" 2>/dev/null || true
+        rmdir "$W/cpuctl" 2>/dev/null || true
+    fi
+    rm -f "$W/cpuctl.bg" "$W/cpuctl.root" "$W/cpuctl.mounted" "$W/cpuctl.t"
+    return 0
+}
+bg_cpu_promote() {
+    [ -n "$1" ] || return 0
+    [ -r "$W/cpuctl.bg" ] && [ -r "$W/cpuctl.root" ] || return 0
+    read -r _bp_bg < "$W/cpuctl.bg" 2>/dev/null
+    read -r _bp_rt < "$W/cpuctl.root" 2>/dev/null
+    [ -n "$_bp_bg" ] && [ "$_bp_bg" != none ] && [ -w "$_bp_rt/cgroup.procs" ] || return 0
+    case "$1" in home|com.veradroid.*) return 0 ;; esac
+    for _bp_id in $(bg_pkg_pids "$1"); do
+        grep -qx "$_bp_id" "$_bp_bg/cgroup.procs" 2>/dev/null && echo "$_bp_id" > "$_bp_rt/cgroup.procs" 2>/dev/null || true
+    done
+    return 0
+}
+bg_cpu_tick() {
+    [ "${CPU_BG_THROTTLE:-1}" = 1 ] || return 0
+    [ -s "$W/memfg.bg" ] || return 0
+    [ -f "$W/cpuctl.bg" ] || cpuctl_setup
+    read -r _bc_bg < "$W/cpuctl.bg" 2>/dev/null
+    [ -n "$_bc_bg" ] && [ "$_bc_bg" != none ] && [ -w "$_bc_bg/cgroup.procs" ] || return 0
+    _bc_up=
+    if [ -r "${WIFI_UPTIME:-/proc/uptime}" ]; then
+        read -r _bc_up _ < "${WIFI_UPTIME:-/proc/uptime}" 2>/dev/null; _bc_up=${_bc_up%%.*}
+        case "$_bc_up" in ''|*[!0-9]*) _bc_up= ;; esac
+    fi
+    if [ -n "$_bc_up" ] && [ -r "$W/cpuctl.t" ]; then
+        read -r _bc_pt _ < "$W/cpuctl.t" 2>/dev/null
+        case "$_bc_pt" in ''|*[!0-9]*) _bc_pt= ;; esac
+        [ -n "$_bc_pt" ] && [ "$_bc_up" -ge "$_bc_pt" ] && [ $((_bc_up - _bc_pt)) -lt 60 ] && return 0
+    fi
+    [ -n "$_bc_up" ] && echo "$_bc_up" > "$W/cpuctl.t"
+    _bc_cur=$(cat "$W/memfg.cur" 2>/dev/null)
+    while read -r _bc_p _bc_ts; do
+        case "$_bc_p" in ''|home|com.veradroid.*|android|com.android.*|"$_bc_cur") continue ;; esac
+        appprof_valid_pkg "$_bc_p" 2>/dev/null || continue
+        bg_restrict_allowed "$_bc_p" && continue
+        _bc_pids=$(bg_pkg_pids "$_bc_p")
+        [ -n "$_bc_pids" ] || continue
+        bg_pids_protected "$_bc_pids" && continue
+        for _bc_id in $_bc_pids; do
+            grep -qx "$_bc_id" "$_bc_bg/cgroup.procs" 2>/dev/null || echo "$_bc_id" > "$_bc_bg/cgroup.procs" 2>/dev/null || true
+        done
+    done < "$W/memfg.bg"
+    return 0
+}
 
 # ---- 切换应用冻结后台（BG_FREEZE，默认关；实验开关）----
 # 2026-11-25 用户诊断（PW6 微信读书）实证：Android 7.1 没有内核/AMS 级应用冻结协同，切走 1 秒直接 SIGSTOP
@@ -289,6 +383,7 @@ mem_fg() {
     [ "$mf_locked" = 1 ] && memfg_unlock
     [ "$mf_changed" = 1 ] || return 0
     wifi_idle_wake
+    bg_cpu_promote "$mf_new"
     [ "$mf_new" = home ] && { rm -f $W/memkeep.t; mem_keep_tick; }
     if [ "$mf_sched" = 1 ]; then
         ( sleep "${BG_FREEZE_DELAY:-15}"; bg_freeze_sweep ) </dev/null >/dev/null 2>&1 &
@@ -396,6 +491,138 @@ boot_block_apply() {
     return 0
 }
 
+# ---- Android 7.1 原生后台限制（BG_RESTRICT）：RUN_IN_BACKGROUND + Data Saver ----
+# 与 BG_FREEZE 原始 SIGSTOP 不同：通过 Android 原生 appops/netpolicy 通知 AMS/JobScheduler/NetworkPolicyManager
+# 在应用退到后台（非 TOP / 无前台服务）后温和节流后台服务、定时任务与后台网络；不会冻住 Binder，也不会引发 TIME_TICK ANR 或 WAL 损坏。
+bg_restrict_allowed() {
+    boot_block_allowed "$1" && return 0
+    case "$1" in moe.shizuku.privileged.api) return 0 ;; esac
+    case ",${IDLE_FREEZE_EXCLUDE:-}," in *",$1,"*) return 0 ;; esac
+    case ",${BG_RUN_ALLOW:-}," in *",$1,"*) return 0 ;; esac
+    [ "$(mem_knob "$1" KEEPALIVE)" = 1 ] && return 0
+    return 1
+}
+_bgr_adb() {
+    if type adb_sh_t >/dev/null 2>&1; then adb_sh_t "$1" "$2"
+    else adb_sh "$2"; fi
+}
+_bgr_sh() { printf '%s\n' "$2" | _bgr_adb "$1" 'sh -s'; }
+bg_restrict_apply() {
+    br_l=$SYS/bgrun.list; br_np=$SYS/bgrun.netpolicy; br_wl=$SYS/bgrun.npwl
+    if [ "${BG_RESTRICT:-1}" != 1 ]; then
+        [ -s "$br_l" ] || [ -f "$br_np" ] || [ -s "$br_wl" ] || return 0
+        br_sc='command -v cmd >/dev/null 2>&1 || exit 0'
+        br_has=0
+        if [ -s "$br_l" ]; then
+            while read -r br_p; do
+                appprof_valid_pkg "$br_p" 2>/dev/null || continue
+                br_sc="$br_sc; cmd appops set $br_p RUN_IN_BACKGROUND allow >/dev/null 2>&1 && echo ALLOW $br_p"
+                br_has=1
+            done < "$br_l"
+        fi
+        if [ -s "$br_wl" ]; then
+            while read -r br_u; do
+                case "$br_u" in ''|*[!0-9]*) continue ;; esac
+                br_sc="$br_sc; cmd netpolicy remove restrict-background-whitelist $br_u >/dev/null 2>&1"
+                br_has=1
+            done < "$br_wl"
+        fi
+        if [ -f "$br_np" ]; then
+            br_sc="$br_sc; cmd netpolicy set restrict-background false >/dev/null 2>&1 && echo NP_OFF"
+            br_has=1
+        fi
+        [ "$br_has" = 1 ] || { rm -f "$br_l" "$br_np" "$br_wl"; return 0; }
+        br_out=$(_bgr_sh 30 "$br_sc" 2>/dev/null | tr -d '\r')
+        br_rn=$(printf '%s\n' "$br_out" | grep -c '^ALLOW ')
+        if [ -s "$br_l" ]; then
+            : > "$br_l.tmp"
+            while read -r br_p; do
+                printf '%s\n' "$br_out" | grep -qx "ALLOW $br_p" || echo "$br_p" >> "$br_l.tmp"
+            done < "$br_l"
+            if [ -s "$br_l.tmp" ]; then mv -f "$br_l.tmp" "$br_l"; else rm -f "$br_l" "$br_l.tmp"; fi
+        fi
+        printf '%s\n' "$br_out" | grep -qx 'NP_OFF' && rm -f "$br_np"
+        rm -f "$br_wl"
+        [ "$br_rn" -gt 0 ] || [ ! -f "$br_np" ] && t "bgrestrict: restored $br_rn third-party apps (BG_RESTRICT=${BG_RESTRICT:-0})"
+        return 0
+    fi
+    br_3=$(_bgr_adb 15 'pm list packages -3' 2>/dev/null | tr -d '\r' | sed -n 's/^package://p')
+    [ -n "$br_3" ] || return 0
+    # 清理已卸载的包记录
+    if [ -s "$br_l" ]; then
+        : > "$br_l.tmp"
+        while read -r br_p; do
+            printf '%s\n' "$br_3" | grep -qx "$br_p" && echo "$br_p" >> "$br_l.tmp"
+        done < "$br_l"
+        mv -f "$br_l.tmp" "$br_l"
+    else
+        touch "$br_l"
+    fi
+    br_sc='command -v cmd >/dev/null 2>&1 || exit 0; cmd appops get android RUN_IN_BACKGROUND >/dev/null 2>&1 || exit 0'
+    for br_p in $br_3; do
+        appprof_valid_pkg "$br_p" 2>/dev/null || continue
+        if bg_restrict_allowed "$br_p"; then
+            if grep -qxF "$br_p" "$br_l"; then
+                br_sc="$br_sc; cmd appops set $br_p RUN_IN_BACKGROUND allow >/dev/null 2>&1 && echo ALLOW $br_p"
+            fi
+        else
+            br_sc="$br_sc; _st=\$(cmd appops get $br_p RUN_IN_BACKGROUND 2>/dev/null); case \$_st in *ignore*) ;; *'No operations'*|*allow*|*default*) cmd appops set $br_p RUN_IN_BACKGROUND ignore >/dev/null 2>&1 && echo IGN $br_p ;; esac"
+        fi
+    done
+    # Data Saver + 白名单（若镜像 netpolicy 支持；不支持则静默跳过）
+    br_want_wl=
+    if [ -r "$SYS/data/system/packages.list" ]; then
+        for br_wp in com.veradroid.home com.veradroid.ime; do
+            br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+            case "$br_u" in ''|*[!0-9]*) ;; *) br_want_wl="$br_want_wl $br_u" ;; esac
+        done
+        for br_wp in $br_3; do
+            bg_restrict_allowed "$br_wp" || continue
+            br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+            case "$br_u" in ''|*[!0-9]*) ;; *) [ "$br_u" -ge 10000 ] 2>/dev/null && br_want_wl="$br_want_wl $br_u" ;; esac
+        done
+    fi
+    br_sc="$br_sc; if _np=\$(cmd netpolicy get restrict-background 2>/dev/null); then case \$_np in *disabled*) cmd netpolicy set restrict-background true >/dev/null 2>&1 && echo NP_ON ;; esac; fi"
+    for br_u in $br_want_wl; do
+        if [ ! -s "$br_wl" ] || ! grep -qxF "$br_u" "$br_wl" 2>/dev/null; then
+            br_sc="$br_sc; cmd netpolicy add restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLADD $br_u"
+        fi
+    done
+    if [ -s "$br_wl" ]; then
+        while read -r br_u; do
+            case "$br_u" in ''|*[!0-9]*) continue ;; esac
+            case " $br_want_wl " in *" $br_u "*) continue ;; esac
+            br_sc="$br_sc; cmd netpolicy remove restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLDEL $br_u"
+        done < "$br_wl"
+    fi
+    br_out=$(_bgr_sh 30 "$br_sc" 2>/dev/null | tr -d '\r')
+    br_new=0; br_alw=0
+    while IFS= read -r br_line; do
+        case "$br_line" in
+            "IGN "*)
+                br_p=${br_line#IGN }
+                appprof_valid_pkg "$br_p" 2>/dev/null || continue
+                grep -qxF "$br_p" "$br_l" || { echo "$br_p" >> "$br_l"; br_new=$((br_new + 1)); } ;;
+            "ALLOW "*)
+                br_p=${br_line#ALLOW }
+                grep -vxF "$br_p" "$br_l" > "$br_l.tmp" 2>/dev/null && mv -f "$br_l.tmp" "$br_l"
+                br_alw=$((br_alw + 1)) ;;
+            NP_ON) : > "$br_np" ;;
+            "WLADD "*)
+                br_u=${br_line#WLADD }
+                touch "$br_wl"
+                grep -qxF "$br_u" "$br_wl" || echo "$br_u" >> "$br_wl" ;;
+            "WLDEL "*)
+                br_u=${br_line#WLDEL }
+                [ -s "$br_wl" ] && grep -vxF "$br_u" "$br_wl" > "$br_wl.tmp" 2>/dev/null && mv -f "$br_wl.tmp" "$br_wl" ;;
+        esac
+    done <<EOF
+$br_out
+EOF
+    t "bgrestrict: $(wc -l < "$br_l" 2>/dev/null | tr -d ' ') third-party apps restricted ($br_new new, $br_alw restored)"
+    return 0
+}
+
 # ---- 无可用网络持续超时自动关 Wi-Fi（WIFI_NONET_OFF_MIN；仅无网时计时，已连网从不关，不防居家调试）----
 wifi_nonet_tick() {
     [ "${WIFI_NONET_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.nonet $W/wifi.nonet.chk; return 0; }
@@ -447,26 +674,54 @@ wifi_nonet_tick() {
     return 0
 }
 # ---- Wi-Fi 空闲关闭（WIFI_IDLE_OFF_MIN）----
+wifi_ssh_busy() {
+    _ws_f=
+    [ -r "${WIFI_PROC_NET_TCP:-/proc/net/tcp}" ] && _ws_f="${WIFI_PROC_NET_TCP:-/proc/net/tcp}"
+    [ -r "${WIFI_PROC_NET_TCP6:-/proc/net/tcp6}" ] && _ws_f="${_ws_f:+$_ws_f }${WIFI_PROC_NET_TCP6:-/proc/net/tcp6}"
+    [ -n "$_ws_f" ] || return 1
+    awk '
+        FNR == 1 { next }
+        $4 == "01" {
+            n = split($2, a, ":")
+            if (n == 2 && a[2] ~ /^(08[Aa][Ee]|0016)$/ && a[1] !~ /^(0100007[Ff]|0000000000000000(0000000000000001|[Ff][Ff][Ff][Ff]00000100007[Ff]))$/) {
+                found = 1; exit 0
+            }
+        }
+        END { exit !found }
+    ' $_ws_f 2>/dev/null
+}
 wifi_idle_tick() {
     wifi_nonet_tick
-    [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || return 0
+    [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.idle; return 0; }
     type wifi_dev >/dev/null 2>&1 && type wifi_set >/dev/null 2>&1 || return 0
     [ -f $W/wifi.idleoff ] && return 0
-    [ -f $W/fwd.id ] && { rm -f $W/wifi.idle; return 0; }       # 传书网页开着
-    [ -f $W/dl.active ] && [ $(( $(date +%s) - $(stat -c %Y $W/dl.active 2>/dev/null || echo 0) )) -lt 35 ] && { rm -f $W/wifi.idle; return 0; }   # 下载进行中不关 Wi-Fi
-    wi_d=$(wifi_dev); wi_now=$(cut -d. -f1 /proc/uptime)
-    [ -d /sys/class/net/$wi_d ] || return 0
-    wi_b=$(( $(cat /sys/class/net/$wi_d/statistics/rx_bytes 2>/dev/null || echo 0) + $(cat /sys/class/net/$wi_d/statistics/tx_bytes 2>/dev/null || echo 0) ))
+    if [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || wifi_ssh_busy; then
+        rm -f $W/wifi.idle; return 0
+    fi
+    if [ -f $W/dl.active ]; then
+        _wi_dl=$(stat -c %Y "$W/dl.active" 2>/dev/null || stat -f %m "$W/dl.active" 2>/dev/null || echo 0)
+        [ $(( $(date +%s) - _wi_dl )) -lt 35 ] && { rm -f $W/wifi.idle; return 0; }
+    fi
+    wi_d=$(wifi_dev)
+    [ -d "${WIFI_SYS_NET:-/sys/class/net}/$wi_d" ] || { rm -f $W/wifi.idle; return 0; }
+    read -r wi_now _ < "${WIFI_UPTIME:-/proc/uptime}" 2>/dev/null || wi_now=0
+    wi_now=${wi_now%%.*}
+    case "$wi_now" in ''|*[!0-9]*) wi_now=0 ;; esac
+    wi_b=$(( $(cat "${WIFI_SYS_NET:-/sys/class/net}/$wi_d/statistics/rx_bytes" 2>/dev/null || echo 0) + $(cat "${WIFI_SYS_NET:-/sys/class/net}/$wi_d/statistics/tx_bytes" 2>/dev/null || echo 0) ))
     set -- $(cat $W/wifi.idle 2>/dev/null)        # 上次采样时间 字节数 开始空闲的时间
     if [ -z "$1" ]; then echo "$wi_now $wi_b $wi_now" > $W/wifi.idle; return 0; fi
     wi_dt=$((wi_now - $1)); wi_since=$3
-    if [ "$wi_b" -lt "$2" ] 2>/dev/null; then
+    if [ "$wi_now" -lt "$1" ] 2>/dev/null || [ "$wi_b" -lt "$2" ] 2>/dev/null; then
         wi_since=$wi_now
-    elif [ $wi_dt -gt 0 ] && [ $(( (wi_b - $2) / wi_dt )) -ge ${WIFI_IDLE_BPS:-512} ]; then
+    elif [ "$wi_dt" -gt 0 ] && [ $(( (wi_b - $2) / wi_dt )) -ge ${WIFI_IDLE_BPS:-512} ]; then
         wi_since=$wi_now
     fi
     echo "$wi_now $wi_b $wi_since" > $W/wifi.idle
     if [ $((wi_now - wi_since)) -ge $((WIFI_IDLE_OFF_MIN * 60)) ]; then
+        if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+            rm -f $W/wifi.idle
+            return 0
+        fi
         wifi_set 0 && { touch $W/wifi.idleoff; rm -f $W/wifi.idle; t "wifi: idle ${WIFI_IDLE_OFF_MIN} min, turned off (on again at the next app switch)"; }
     fi
     return 0

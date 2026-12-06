@@ -274,7 +274,7 @@ appslim_tick() {
     [ "$at_m" = "$(cat $W/appslim.mtime 2>/dev/null)" ] && return 0
     at_s=$(appslim_sig)
     [ "$at_s" = "$(cat $W/appslim.sig 2>/dev/null)" ] && { echo "$at_m" > $W/appslim.mtime; return 0; }
-    ( appslim_all update 0 && echo "$at_m" > $W/appslim.mtime ) &
+    ( appslim_all update 0 && { type bg_restrict_apply >/dev/null 2>&1 && bg_restrict_apply; echo "$at_m" > $W/appslim.mtime; } ) &
     return 0
 }
 
