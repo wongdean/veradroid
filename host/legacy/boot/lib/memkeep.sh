@@ -542,7 +542,7 @@ bg_restrict_apply() {
             if [ -s "$br_l.tmp" ]; then mv -f "$br_l.tmp" "$br_l"; else rm -f "$br_l" "$br_l.tmp"; fi
         fi
         printf '%s\n' "$br_out" | grep -qx 'NP_OFF' && rm -f "$br_np"
-        rm -f "$br_wl"
+        rm -f "$br_wl"; [ -n "$W" ] && rm -f "$W/bgrun.np_na" 2>/dev/null || true
         [ "$br_rn" -gt 0 ] || [ ! -f "$br_np" ] && t "bgrestrict: restored $br_rn third-party apps (BG_RESTRICT=${BG_RESTRICT:-0})"
         return 0
     fi
@@ -569,31 +569,33 @@ bg_restrict_apply() {
             br_sc="$br_sc; _st=\$(cmd appops get $br_p RUN_IN_BACKGROUND 2>/dev/null); case \$_st in *ignore*) ;; *'No operations'*|*allow*|*default*) cmd appops set $br_p RUN_IN_BACKGROUND ignore >/dev/null 2>&1 && echo IGN $br_p ;; esac"
         fi
     done
-    # Data Saver + 白名单（若镜像 netpolicy 支持；不支持则静默跳过）
-    br_want_wl=
-    if [ -r "$SYS/data/system/packages.list" ]; then
-        for br_wp in com.veradroid.home com.veradroid.ime; do
-            br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
-            case "$br_u" in ''|*[!0-9]*) ;; *) br_want_wl="$br_want_wl $br_u" ;; esac
-        done
-        for br_wp in $br_3; do
-            bg_restrict_allowed "$br_wp" || continue
-            br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
-            case "$br_u" in ''|*[!0-9]*) ;; *) [ "$br_u" -ge 10000 ] 2>/dev/null && br_want_wl="$br_want_wl $br_u" ;; esac
-        done
-    fi
-    br_sc="$br_sc; if _np=\$(cmd netpolicy get restrict-background 2>/dev/null); then case \$_np in *disabled*) cmd netpolicy set restrict-background true >/dev/null 2>&1 && echo NP_ON ;; esac; fi"
-    for br_u in $br_want_wl; do
-        if [ ! -s "$br_wl" ] || ! grep -qxF "$br_u" "$br_wl" 2>/dev/null; then
-            br_sc="$br_sc; cmd netpolicy add restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLADD $br_u"
+    # Data Saver + 白名单（若镜像 netpolicy 支持；System ready: false 等不支持情形记 $W/bgrun.np_na 缓存跳过）
+    if [ -z "$W" ] || [ ! -f "$W/bgrun.np_na" ]; then
+        br_want_wl=
+        if [ -r "$SYS/data/system/packages.list" ]; then
+            for br_wp in com.veradroid.home com.veradroid.ime; do
+                br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+                case "$br_u" in ''|*[!0-9]*) ;; *) br_want_wl="$br_want_wl $br_u" ;; esac
+            done
+            for br_wp in $br_3; do
+                bg_restrict_allowed "$br_wp" || continue
+                br_u=$(awk -v p="$br_wp" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+                case "$br_u" in ''|*[!0-9]*) ;; *) [ "$br_u" -ge 10000 ] 2>/dev/null && br_want_wl="$br_want_wl $br_u" ;; esac
+            done
         fi
-    done
-    if [ -s "$br_wl" ]; then
-        while read -r br_u; do
-            case "$br_u" in ''|*[!0-9]*) continue ;; esac
-            case " $br_want_wl " in *" $br_u "*) continue ;; esac
-            br_sc="$br_sc; cmd netpolicy remove restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLDEL $br_u"
-        done < "$br_wl"
+        br_sc="$br_sc; if _np=\$(cmd netpolicy get restrict-background 2>/dev/null); then case \$_np in *disabled*) cmd netpolicy set restrict-background true >/dev/null 2>&1; case \$(cmd netpolicy get restrict-background 2>/dev/null) in *enabled*) echo NP_ON ;; *) echo NP_UNAVAIL ;; esac ;; *enabled*) ;; *) echo NP_UNAVAIL ;; esac; fi"
+        for br_u in $br_want_wl; do
+            if [ ! -s "$br_wl" ] || ! grep -qxF "$br_u" "$br_wl" 2>/dev/null; then
+                br_sc="$br_sc; cmd netpolicy add restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLADD $br_u"
+            fi
+        done
+        if [ -s "$br_wl" ]; then
+            while read -r br_u; do
+                case "$br_u" in ''|*[!0-9]*) continue ;; esac
+                case " $br_want_wl " in *" $br_u "*) continue ;; esac
+                br_sc="$br_sc; cmd netpolicy remove restrict-background-whitelist $br_u >/dev/null 2>&1 && echo WLDEL $br_u"
+            done < "$br_wl"
+        fi
     fi
     br_out=$(_bgr_sh 30 "$br_sc" 2>/dev/null | tr -d '\r')
     br_new=0; br_alw=0
@@ -607,7 +609,8 @@ bg_restrict_apply() {
                 br_p=${br_line#ALLOW }
                 grep -vxF "$br_p" "$br_l" > "$br_l.tmp" 2>/dev/null && mv -f "$br_l.tmp" "$br_l"
                 br_alw=$((br_alw + 1)) ;;
-            NP_ON) : > "$br_np" ;;
+            NP_ON) [ -n "$W" ] && rm -f "$W/bgrun.np_na" 2>/dev/null; : > "$br_np" ;;
+            NP_UNAVAIL) rm -f "$br_np"; [ -n "$W" ] && [ -d "$W" ] && : > "$W/bgrun.np_na" ;;
             "WLADD "*)
                 br_u=${br_line#WLADD }
                 touch "$br_wl"

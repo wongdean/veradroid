@@ -142,14 +142,67 @@ net_start() {
 # slirp（Android 的 eth0 重建、重新 DHCP，旧连接全部断开重连）；chroot 模式下 netd 卡死就结束它（init 会拉起来）。每一步记日志。
 # 用着的时候（没冻结、没屏保）每 NET_CHECK_S 秒（默认 600，0 = 不查）也查一次；平时看门狗只比较几个 /sys、/proc 里的值，不发包。
 NET_PROBE_HOSTS=${NET_PROBE_HOSTS:-"connect.rom.miui.com www.baidu.com www.qq.com cp.cloudflare.com"}   # 最后一个不在国内：国外 / 屏蔽了国内站的网络上，前三个全不通不等于没网（每个最多 12 秒）
+# 纯 shell 零 fork 采集网络指纹：默认路由、接口索引/状态、本地 IPv4 与 DNS，命中缓存时跳过 ip/awk 子进程
+_net_sig_fp() {
+    [ -r "${NET_ROUTE_PROC:-/proc/net/route}" ] || return 1
+    [ -r "${NET_RESOLV:-/etc/resolv.conf}" ] || return 1
+    [ -r "${NET_FIB_PROC:-/proc/net/fib_trie}" ] || return 1
+    _rf_rt=; _rf_dev=
+    while read -r _nr_if _nr_dst _nr_gw _nr_fl _ || [ -n "$_nr_if" ]; do
+        [ "$_nr_if" = Iface ] && continue
+        [ "$_nr_dst" = 00000000 ] || continue
+        _rf_rt="${_rf_rt}${_nr_if}:${_nr_gw}:${_nr_fl};"
+        [ -n "$_rf_dev" ] || _rf_dev=$_nr_if
+    done < "${NET_ROUTE_PROC:-/proc/net/route}" 2>/dev/null
+    _rf_idx=; _rf_op=
+    if [ -n "$_rf_dev" ]; then
+        read -r _rf_idx < "${NET_SYS:-/sys/class/net}/$_rf_dev/ifindex" 2>/dev/null || true
+        read -r _rf_op < "${NET_SYS:-/sys/class/net}/$_rf_dev/operstate" 2>/dev/null || true
+    fi
+    _rf_ip=; _ft_in=0; _ft_prev=
+    while read -r _ft_a _ft_b _ft_c _ || [ -n "$_ft_a" ]; do
+        case "$_ft_a" in
+            Local:) _ft_in=1; _ft_prev= ;;
+            Main:) _ft_in=0; _ft_prev= ;;
+            \|--) [ "$_ft_in" = 1 ] && _ft_prev=$_ft_b ;;
+            /*) [ "$_ft_in" = 1 ] && case "$_ft_a:$_ft_b:$_ft_c" in /32:host:LOCAL*|*:link:UNICAST*) _rf_ip="${_rf_ip}${_ft_prev}${_ft_a}," ;; esac ;;
+        esac
+    done < "${NET_FIB_PROC:-/proc/net/fib_trie}" 2>/dev/null
+    _rf_dns=
+    while read -r _rs_k _rs_v _ || [ -n "$_rs_k" ]; do
+        [ "$_rs_k" = nameserver ] && _rf_dns="${_rf_dns}${_rs_v},"
+    done < "${NET_RESOLV:-/etc/resolv.conf}" 2>/dev/null
+    _NS_FP="${_rf_rt:-NONE}|${_rf_idx}|${_rf_op}|${_rf_ip}|${_rf_dns}"
+    return 0
+}
 net_sig() { # Kindle 现在的网络：默认路由的网卡 + 它的 ifindex + IPv4 地址 + 网关 + DNS（变了就要查一次）
+    _NS_FP=
+    if [ -n "$W" ] && _net_sig_fp; then
+        if [ -r "$W/net.sig.cache" ]; then
+            _ns_cfp=; _ns_csig=
+            { read -r _ns_cfp; read -r _ns_csig; } < "$W/net.sig.cache" 2>/dev/null
+            if [ -n "$_NS_FP" ] && [ "$_NS_FP" = "$_ns_cfp" ] && [ -n "$_ns_csig" ]; then
+                printf '%s\n' "$_ns_csig"
+                return 0
+            fi
+        fi
+    fi
     set -- $(ip route 2>/dev/null | awk '$1 == "default" { d=""; g=""; for (i = 1; i < NF; i++) { if ($i == "dev") d = $(i + 1); else if ($i == "via") g = $(i + 1) } if (d != "") { print d, g; exit } }')
     ns_dev=$1; ns_gw=$2
-    [ -n "$ns_dev" ] || { echo none; return 0; }
-    ns_idx=; read -r ns_idx < "/sys/class/net/$ns_dev/ifindex" 2>/dev/null || true
-    ns_ip=$(ip -4 addr show dev "$ns_dev" 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
-    ns_dns=$(awk '/^nameserver/ { printf "%s,", $2 }' /etc/resolv.conf 2>/dev/null)
-    echo "$ns_dev $ns_idx $ns_ip $ns_gw $ns_dns"
+    if [ -n "$ns_dev" ]; then
+        ns_idx=; read -r ns_idx < "${NET_SYS:-/sys/class/net}/$ns_dev/ifindex" 2>/dev/null || true
+        ns_ip=$(ip -4 addr show dev "$ns_dev" 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
+        ns_dns=$(awk '/^nameserver/ { printf "%s,", $2 }' "${NET_RESOLV:-/etc/resolv.conf}" 2>/dev/null)
+        _ns_res="$ns_dev $ns_idx $ns_ip $ns_gw $ns_dns"
+    else
+        _ns_res=none
+    fi
+    if [ -n "$_NS_FP" ] && [ -n "$W" ] && [ -d "$W" ] && { [ "$_ns_res" != none ] || [ -z "$_rf_rt" ]; }; then
+        _ns_u=; if type _vd_uniq >/dev/null 2>&1; then _vd_uniq _ns_u; elif [ -r /proc/self/stat ]; then read -r _ns_u _ < /proc/self/stat 2>/dev/null || _ns_u=$$; else _ns_u=$$; fi
+        printf '%s\n%s\n' "$_NS_FP" "$_ns_res" > "$W/net.sig.cache.tmp.$_ns_u" 2>/dev/null &&
+            mv -f "$W/net.sig.cache.tmp.$_ns_u" "$W/net.sig.cache" 2>/dev/null || rm -f "$W/net.sig.cache.tmp.$_ns_u"
+    fi
+    printf '%s\n' "$_ns_res"
 }
 net_host_up() { # Kindle 自己有默认路由和地址（不发包）。chroot：还得是 Android 跟踪的那块网卡（Wi-Fi 断着时可能只剩 USB 网络）
     nh_d=$(net_sig | cut -d' ' -f1); [ "$nh_d" != none ] || return 1
@@ -395,7 +448,8 @@ net_watch_tick() {
             [ -n "$_nw_wu" ] && [ $((nw_now - ${_nw_wu%%.*})) -lt 25 ] 2>/dev/null && _nw_grace=1
         fi
     fi
-    if [ "$nw_s" != "$(cat $W/net.sig 2>/dev/null)" ]; then
+    _nw_cur=; [ -r $W/net.sig ] && read -r _nw_cur < $W/net.sig 2>/dev/null
+    if [ "$nw_s" != "$_nw_cur" ]; then
         [ "$_nw_grace" = 1 ] && return 0
         if [ ! -f $W/net.sig ]; then
             echo "$nw_s" > $W/net.sig; echo "$nw_now start" > $W/net.last
@@ -409,7 +463,8 @@ net_watch_tick() {
     fi
     [ "$_nw_grace" = 1 ] || net_offline_sync "$nw_s"
     [ "${NET_CHECK_S:-600}" -gt 0 ] 2>/dev/null || return 0
-    [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
+    _nw_sc=; [ -r $W/sleep.cur ] && read -r _nw_sc < $W/sleep.cur 2>/dev/null
+    [ "$_nw_sc" = saver ] && return 0
     read -r nw_l _ < $W/net.last 2>/dev/null
     [ $((nw_now - ${nw_l:-0})) -ge ${NET_CHECK_S:-600} ] || return 0
     echo "$nw_now pending" > $W/net.last

@@ -557,4 +557,86 @@ echo "$out_wd" | grep -q '^CALM=45$' || fail "wd_sleep_for calm idle did not bac
 echo "$out_wd" | grep -q '^FWD=20$' || fail "wd_sleep_for fwd.id should be 20: $out_wd"
 echo "$out_wd" | grep -q '^SAVER=120$' || fail "wd_sleep_for saver_frozen should be 120: $out_wd"
 
+# 4e. net_sig zero-fork cache hit/invalidation + netpolicy System ready: false NP_UNAVAIL cache
+NS=$T/ns; mkdir -p "$NS/bin" "$NS/w" "$NS/sys/wlan0"
+cat > "$NS/route" <<'REOF'
+Iface	Destination	Gateway	Flags	RefCnt	Use	Metric	Mask	MTU	Window	IRTT
+wlan0	00000000	011FA8C0	0003	0	0	0	00000000	0	0	0
+REOF
+cat > "$NS/fib" <<'FEOF'
+Main:
+  +-- 0.0.0.0/0 3 0 5
+Local:
+  +-- 192.168.31.0/24 2 1 2
+     +-- 192.168.31.0/26 2 0 2
+        |-- 192.168.31.0
+           /24 link UNICAST
+        |-- 192.168.31.44
+           /32 host LOCAL
+FEOF
+echo 11 > "$NS/sys/wlan0/ifindex"; echo up > "$NS/sys/wlan0/operstate"
+echo "nameserver 192.168.31.1" > "$NS/resolv.conf"
+cat > "$NS/bin/ip" <<EOF
+#!/bin/sh
+echo "call \$*" >> "$NS/ip.calls"
+case "\$*" in
+    route)
+        _d=\$(awk '\$2 == "00000000" { print \$1; exit }' "$NS/route")
+        [ -n "\$_d" ] && echo "default via 192.168.31.1 dev \$_d" ;;
+    "-4 addr show dev wlan0") echo "    inet \$(cat "$NS/ipval")/24 brd 192.168.31.255 scope global wlan0" ;;
+esac
+EOF
+chmod +x "$NS/bin/ip"
+echo "192.168.31.44" > "$NS/ipval"
+: > "$NS/ip.calls"
+out_ns=$(PATH="$NS/bin:$PATH" W="$NS/w" NET_ROUTE_PROC="$NS/route" NET_FIB_PROC="$NS/fib" NET_SYS="$NS/sys" NET_RESOLV="$NS/resolv.conf" NS="$NS" sh -c '
+    t() { :; }
+    . host/pw6/boot/lib/network.sh
+    echo "S1=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    echo "S2=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    echo "192.168.31.99" > "$NS/ipval"
+    sed "s/192.168.31.44/192.168.31.99/" "$NS/fib" > "$NS/fib.tmp" && mv "$NS/fib.tmp" "$NS/fib"
+    echo "S3=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    echo 12 > "$NS/sys/wlan0/ifindex"
+    echo "S4=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    printf "nameserver 8.8.8.8\n" > "$NS/resolv.conf"
+    echo "S5=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    printf "Iface\tDestination\tGateway\tFlags\n" > "$NS/route"
+    echo "S6=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+    echo "S7=$(net_sig) CALLS=$(wc -l < $NS/ip.calls | tr -d " ")"
+' 2>&1) || fail "net_sig cache test crashed: $out_ns"
+echo "$out_ns" | grep -q '^S1=wlan0 11 192.168.31.44/24 192.168.31.1 192.168.31.1, CALLS=2$' || fail "net_sig pass1 wrong: $out_ns"
+echo "$out_ns" | grep -q '^S2=wlan0 11 192.168.31.44/24 192.168.31.1 192.168.31.1, CALLS=2$' || fail "net_sig did not hit cache on pass2: $out_ns"
+echo "$out_ns" | grep -q '^S3=wlan0 11 192.168.31.99/24 192.168.31.1 192.168.31.1, CALLS=4$' || fail "net_sig did not invalidate on fib_trie IP change: $out_ns"
+echo "$out_ns" | grep -q '^S4=wlan0 12 192.168.31.99/24 192.168.31.1 192.168.31.1, CALLS=6$' || fail "net_sig did not invalidate on ifindex change: $out_ns"
+echo "$out_ns" | grep -q '^S5=wlan0 12 192.168.31.99/24 192.168.31.1 8.8.8.8, CALLS=8$' || fail "net_sig did not invalidate on DNS change: $out_ns"
+echo "$out_ns" | grep -q '^S6=none CALLS=9$' || fail "net_sig offline route change wrong: $out_ns"
+echo "$out_ns" | grep -q '^S7=none CALLS=9$' || fail "net_sig offline cache hit failed: $out_ns"
+
+# NP_UNAVAIL test when netpolicy set restrict-background true stays disabled
+BRN=$T/brn; mkdir -p "$BRN/bin" "$BRN/sys/data/system" "$BRN/w" "$BRN/x" "$BRN/appops"
+printf 'com.tencent.weread.eink 10010 0 /data/data/com.tencent.weread.eink default\n' > "$BRN/sys/data/system/packages.list"
+cat > "$BRN/bin/cmd" <<EOF
+#!/bin/sh
+sub=\$1; shift
+case "\$sub" in
+    appops) [ "\$1" = get ] && echo "No operations." || echo "\$4" > "$BRN/appops/\$2" ;;
+    netpolicy) echo "NP \$*" >> "$BRN/np.calls"; [ "\$1:\$2" = "get:restrict-background" ] && echo "Restrict background status: disabled"; exit 0 ;;
+esac
+EOF
+chmod +x "$BRN/bin/cmd"
+out_np=$(PATH="$BRN/bin:$PATH" W="$BRN/w" X="$BRN/x" SYS="$BRN/sys" BRN="$BRN" sh -c '
+    t() { :; }
+    appprof_valid_pkg() { case "$1" in ""|*[!A-Za-z0-9._]*) return 1 ;; esac; }
+    adb_sh() { case "$1" in "pm list packages -3") echo "package:com.tencent.weread.eink" ;; *) /bin/sh -c "export PATH=\"$PATH\"; $*" ;; esac; }
+    . host/pw6/boot/lib/memkeep.sh
+    BG_RESTRICT=1
+    bg_restrict_apply >/dev/null
+    C1=$(wc -l < "$BRN/np.calls" | tr -d " ")
+    bg_restrict_apply >/dev/null
+    C2=$(wc -l < "$BRN/np.calls" | tr -d " ")
+    echo "NP_FILE=$([ -f $SYS/bgrun.netpolicy ] && echo 1 || echo 0) NP_NA=$([ -f $W/bgrun.np_na ] && echo 1 || echo 0) C1=$C1 C2=$C2 APPOPS=$(cat $BRN/appops/com.tencent.weread.eink 2>/dev/null)"
+' 2>&1) || fail "NP_UNAVAIL test crashed: $out_np"
+echo "$out_np" | grep -q '^NP_FILE=0 NP_NA=1 C1=3 C2=3 APPOPS=ignore$' || fail "NP_UNAVAIL did not cache-skip netpolicy cleanly: $out_np"
+
 echo "PASS kt7-power-slim"
