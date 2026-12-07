@@ -297,7 +297,7 @@ swapfile_off() {
     return 0
 }
 vm_tune_on() {
-    for _vt_kv in "page-cluster:0" "vfs_cache_pressure:${VM_VFS_CACHE_PRESSURE:-60}" "dirty_background_ratio:${VM_DIRTY_BG_RATIO:-5}" "dirty_ratio:${VM_DIRTY_RATIO:-15}"; do
+    for _vt_kv in "page-cluster:0" "vfs_cache_pressure:${VM_VFS_CACHE_PRESSURE:-60}" "dirty_background_ratio:${VM_DIRTY_BG_RATIO:-5}" "dirty_ratio:${VM_DIRTY_RATIO:-15}" "dirty_writeback_centisecs:${VM_DIRTY_WB_CS:-1500}" "dirty_expire_centisecs:${VM_DIRTY_EXP_CS:-6000}"; do
         _vt_k=${_vt_kv%%:*}; _vt_v=${_vt_kv#*:}; _vt_f=/proc/sys/vm/$_vt_k
         [ -w "$_vt_f" ] || continue
         [ -f "$W/vm.$_vt_k.orig" ] || cat "$_vt_f" > "$W/vm.$_vt_k.orig" 2>/dev/null || true
@@ -305,7 +305,7 @@ vm_tune_on() {
     done
 }
 vm_tune_restore() {
-    for _vt_k in page-cluster vfs_cache_pressure dirty_background_ratio dirty_ratio; do
+    for _vt_k in page-cluster vfs_cache_pressure dirty_background_ratio dirty_ratio dirty_writeback_centisecs dirty_expire_centisecs; do
         [ -f "$W/vm.$_vt_k.orig" ] || continue
         [ -w "/proc/sys/vm/$_vt_k" ] && cat "$W/vm.$_vt_k.orig" > "/proc/sys/vm/$_vt_k" 2>/dev/null || true
         rm -f "$W/vm.$_vt_k.orig"
@@ -419,6 +419,14 @@ cpu_gov_restore() {
         echo "$prev" > "$g" 2>/dev/null || true
     done
     rm -f $W/cpu_gov.state
+    _cgs_w=$(cpu_gov_want 2>/dev/null || true)
+    if [ "$prev" = "$_cgs_w" ]; then
+        cpu_gov_tune "$prev" "$_cgs_root"
+    else
+        for _cgs_tf in "$W"/cpu_gov_tune."$prev"_*.orig; do
+            [ -f "$_cgs_tf" ] && { cpu_gov_tune "$prev" "$_cgs_root"; break; }
+        done
+    fi
     t "cpu_gov restored -> $prev"
 }
 cpu_gov_want() {
@@ -426,18 +434,65 @@ cpu_gov_want() {
         ''|stock|off) return 1 ;;
         auto)
             case "${CPU_UNAME_R:-$(uname -r 2>/dev/null)}" in
-                [5-9].*|[1-9][0-9].*) echo schedutil ;;
+                [5-9].*|[1-9][0-9].*)
+                    if [ -r "${1:-}" ]; then
+                        if grep -qw ondemand "$1" 2>/dev/null; then echo ondemand
+                        elif grep -qw schedutil "$1" 2>/dev/null; then echo schedutil
+                        else return 1; fi
+                    else
+                        echo ondemand
+                    fi ;;
                 *) return 1 ;;
             esac ;;
         *) echo "$CPU_GOV" ;;
     esac
 }
+_cpu_gov_set_param() { # dir gov key val
+    [ -w "$1/$3" ] || return 0
+    _cgp_o="$W/cpu_gov_tune.${2}_${3}.orig"
+    [ -f "$_cgp_o" ] || cat "$1/$3" > "$_cgp_o" 2>/dev/null || true
+    _cgp_c=; read -r _cgp_c < "$1/$3" 2>/dev/null || true
+    [ "$_cgp_c" = "$4" ] || printf '%s\n' "$4" > "$1/$3" 2>/dev/null || true
+}
+_cpu_gov_tune_dirs() { # root gov
+    for _cgd_d in "$1"/cpufreq/policy*/"$2" "$1"/cpu*/cpufreq/"$2" "$1"/cpufreq/"$2"; do
+        [ -d "$_cgd_d" ] && printf '%s\n' "$_cgd_d"
+    done
+}
+cpu_gov_tune() { # gov [root]
+    _cgt_g=$1; _cgt_r=${2:-${CPUFREQ_ROOT:-/sys/devices/system/cpu}}
+    for _cgt_d in $(_cpu_gov_tune_dirs "$_cgt_r" "$_cgt_g"); do
+        case "$_cgt_g" in
+            ondemand)
+                _cpu_gov_set_param "$_cgt_d" ondemand sampling_rate "${CPU_ONDEMAND_SAMPLING_US:-80000}"
+                _cpu_gov_set_param "$_cgt_d" ondemand up_threshold "${CPU_ONDEMAND_UP_THRESHOLD:-80}"
+                _cpu_gov_set_param "$_cgt_d" ondemand sampling_down_factor "${CPU_ONDEMAND_DOWN_FACTOR:-3}"
+                _cpu_gov_set_param "$_cgt_d" ondemand ignore_nice_load "${CPU_ONDEMAND_IGNORE_NICE:-1}"
+                ;;
+            schedutil)
+                _cpu_gov_set_param "$_cgt_d" schedutil rate_limit_us "${CPU_SCHEDUTIL_RATE_US:-20000}"
+                ;;
+        esac
+    done
+}
+cpu_gov_tune_restore() { # [root]
+    _cgt_rr=${1:-${CPUFREQ_ROOT:-/sys/devices/system/cpu}}
+    for _cgt_rf in "$W"/cpu_gov_tune.*.orig; do
+        [ -f "$_cgt_rf" ] || continue
+        _cgt_rb=${_cgt_rf##*/cpu_gov_tune.}; _cgt_rb=${_cgt_rb%.orig}
+        _cgt_rg=${_cgt_rb%%_*}; _cgt_rk=${_cgt_rb#*_}
+        for _cgt_rd in $(_cpu_gov_tune_dirs "$_cgt_rr" "$_cgt_rg"); do
+            [ -w "$_cgt_rd/$_cgt_rk" ] && cat "$_cgt_rf" > "$_cgt_rd/$_cgt_rk" 2>/dev/null || true
+        done
+        rm -f "$_cgt_rf"
+    done
+}
 cpu_gov_run_apply() {
-    want=$(cpu_gov_want) || { cpu_gov_run_restore; return 0; }
     _cgr_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
-    _cgr_set=0
+    _cgr_set=0; _cgr_last=
     for g in "$_cgr_root"/cpu*/cpufreq/scaling_governor; do
         [ -w "$g" ] || continue
+        want=$(cpu_gov_want "${g%/*}/scaling_available_governors") || { cpu_gov_run_restore; return 0; }
         grep -qw "$want" "${g%/*}/scaling_available_governors" 2>/dev/null || {
             [ "${CPU_GOV:-auto}" = auto ] || t "cpu: governor $want not available"
             return 0
@@ -445,21 +500,28 @@ cpu_gov_run_apply() {
         [ -f "$W/cpu_gov_run.state" ] || cat "$g" > "$W/cpu_gov_run.state" 2>/dev/null
         _cgr_cur=; read -r _cgr_cur < "$g" 2>/dev/null
         [ "$_cgr_cur" = "$want" ] || { echo "$want" > "$g" 2>/dev/null && _cgr_set=1; }
+        _cgr_last=$want
     done
-    [ "$_cgr_set" = 1 ] && t "cpu: governor -> $want (was $(cat "$W/cpu_gov_run.state" 2>/dev/null))"
+    [ -n "$_cgr_last" ] && cpu_gov_tune "$_cgr_last" "$_cgr_root"
+    [ "$_cgr_set" = 1 ] && t "cpu: governor -> $_cgr_last (was $(cat "$W/cpu_gov_run.state" 2>/dev/null))"
     return 0
 }
 cpu_gov_run_restore() {
-    [ -f "$W/cpu_gov_run.state" ] || return 0
     _cgr_root=${CPUFREQ_ROOT:-/sys/devices/system/cpu}
-    prev=$(cat "$W/cpu_gov_run.state" 2>/dev/null)
-    if [ -n "$prev" ]; then
-        for g in "$_cgr_root"/cpu*/cpufreq/scaling_governor; do
-            [ -w "$g" ] && echo "$prev" > "$g" 2>/dev/null || true
-        done
+    if [ -f "$W/cpu_gov_run.state" ]; then
+        prev=$(cat "$W/cpu_gov_run.state" 2>/dev/null)
+        if [ -n "$prev" ]; then
+            for g in "$_cgr_root"/cpu*/cpufreq/scaling_governor; do
+                [ -w "$g" ] && echo "$prev" > "$g" 2>/dev/null || true
+            done
+        fi
+        rm -f "$W/cpu_gov_run.state" "$W/cpu_gov.state"
+        cpu_gov_tune_restore "$_cgr_root"
+        [ -n "$prev" ] && t "cpu: governor restored -> $prev"
+    else
+        rm -f "$W/cpu_gov.state"
+        cpu_gov_tune_restore "$_cgr_root"
     fi
-    rm -f "$W/cpu_gov_run.state" "$W/cpu_gov.state"
-    [ -n "$prev" ] && t "cpu: governor restored -> $prev"
     return 0
 }
 

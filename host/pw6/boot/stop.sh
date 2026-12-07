@@ -171,14 +171,14 @@ freezer_cleanup
 kmsg "container mounts released"
 # 多看在前台时换过的显示密度会存进 Android 的设置文件：容器已经没了，趁系统盘还挂着把它抹掉（appprof.sh；下次开机前还会再抹一次）
 [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh" && appprof_density_scrub >> $LOG 2>&1
-[ -n "$STALE" ] && { rm -f $W/wifi.idleoff; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; ktch_boost_restore 2>/dev/null || true; cpu_gov_run_restore 2>/dev/null || true; type cpuctl_cleanup >/dev/null 2>&1 && cpuctl_cleanup 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; storage_umount; exit 0; }
+[ -n "$STALE" ] && { [ -f $W/wifi.saveroff ] && wifi_restore_iface 2>/dev/null || true; rm -f $W/wifi.idleoff $W/wifi.saveroff; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; ktch_boost_restore 2>/dev/null || true; cpu_gov_run_restore 2>/dev/null || true; type cpuctl_cleanup >/dev/null 2>&1 && cpuctl_cleanup 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; storage_umount; exit 0; }
 loopdio_restore 2>/dev/null || true
 readahead_restore 2>/dev/null || true
 swapfile_off 2>/dev/null || true
 zram_restore
 wifi_ps_restore
 [ -z "$RS" ] && wifi_restore_iface
-rm -f $W/wifi.idleoff $W/cmdline $W/power.fifo
+rm -f $W/wifi.idleoff $W/wifi.saveroff $W/cmdline $W/power.fifo
 if [ -z "$RS" ] && [ -f "$W/fb0.rotate.orig" ]; then
     _fbr=$(cat "$W/fb0.rotate.orig" 2>/dev/null)
     [ -n "$_fbr" ] && [ -w /sys/class/graphics/fb0/rotate ] && echo "$_fbr" > /sys/class/graphics/fb0/rotate 2>/dev/null || true

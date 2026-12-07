@@ -21,6 +21,8 @@ FWD=$W/fw
 # 恢复只有一个入口 framework_start（stop.sh、冻结返回、容器意外退出后看门狗调的 stop.sh 都走它）：
 # 它按 $FWD 里记下的东西恢复，不依赖当时的设置，所以中途改设置或脚本被杀都不会留下冻着 / 停着的 Kindle 界面。
 FW_BASE="mtp stored webreader kfxreader kfxview todo tmd rcm archive scanner stackdumpd"
+# 实测无依赖、不触发 minervaproxy/tinyrot 副作用的 Kindle 宿主遥测 / 音频心跳服务（KINDLE_SLIM=1，退出由 fw_start_many / $FWD/stopped 自动拉起）
+FW_SLIM_SERVICES="audiomgrd phd acedropboxd perfd odot registrationd viewEventMonitor fqc-log"
 # freeze 名单只放实测过“冻着也没人等它”的进程（KT5 模拟器，按一下电源键到 powerd 进屏保的时间）：
 #   什么都不冻 0.7 秒；冻 KPPMainApp 0.6 秒（可以冻）；冻 fastmetrics 64 秒、期间 powerd 自己的 lipc 属性全部超时（不能冻：
 #   powerd 同步给它报指标）；冻 cvm 46 秒以上没反应（不能冻）。
@@ -46,6 +48,13 @@ fw_services() {
     fi
     if { lowmem || [ "$FW_MODE" = stop ]; } && [ -f /etc/upstart/kppmainapp.conf ]; then FW_SERVICES="$FW_SERVICES kppmainapp"; fi
     [ "$FW_MODE" = stop ] && FW_SERVICES="$FW_SERVICES framework"
+    if [ "${KINDLE_SLIM:-1}" = 1 ]; then
+        _fws_u=${FW_UPSTART_DIR:-/etc/upstart}
+        for _fws_s in $FW_SLIM_SERVICES; do
+            [ -f "$_fws_u/${_fws_s}.conf" ] || continue
+            case " $FW_SERVICES " in *" $_fws_s "*) ;; *) FW_SERVICES="$FW_SERVICES $_fws_s" ;; esac
+        done
+    fi
     return 0
 }
 # 当前在跑的 upstart 任务名（一行一个）
@@ -324,7 +333,7 @@ framework_stop() {
 fw_clear_restart_counters() {
     # 本次开机内的重启次数在 /var/run/upstart/<服务>.restarts（超过 5 就重启整机），跨开机的重启计数在 /var/local/upstart/ 下同名文件
     # 我们主动停 / 起的每一个任务都清：固定那一批、这次实际停掉的、以及跟着框架停掉后由我们起回去的（$FWD/restored）
-    for s in $FW_BASE statusbar kppmainapp framework $(cat $FWD/stopped $FWD/restored 2>/dev/null); do rm -f "/var/run/upstart/$s.restarts" "/var/local/upstart/$s.restarts" 2>/dev/null; done
+    for s in $FW_BASE $FW_SLIM_SERVICES statusbar kppmainapp framework $(cat $FWD/stopped $FWD/restored 2>/dev/null); do rm -f "/var/run/upstart/$s.restarts" "/var/local/upstart/$s.restarts" 2>/dev/null; done
 }
 
 # Kindle 自己的崩溃记录（*_crash_*.tgz / .txt / .mbp1，每份约 3.6 MB）会写进书库 documents：VeraDroid 停 / 恢复 Kindle 界面时

@@ -25,15 +25,20 @@ for h in pw6 k49 legacy; do
     grep -q 'index(\$2, wr) == 1' "$b/stop.sh" || fail "$h stop.sh missing weread tmpfs unmount"
     grep -q 'usleep 800000' "$b/lib/sleep.sh" && fail "$h sleep.sh still has upstream 800ms second FULL flash (Decision 3a)"
     grep -q 'sleep\.wake_up' "$b/lib/sleep.sh" || fail "$h sleep.sh does not record sleep.wake_up"
-    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC NET_CHECK_S LOGD_IDLE_STOP; do
+    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC NET_CHECK_S LOGD_IDLE_STOP WIFI_SAVER_OFF KINDLE_SLIM; do
         grep -q "^    $k=" "$b/lib/settings.sh" || fail "$h settings.sh missing default $k"
     done
     [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for WIFI/KSM/NET"
-    [ "$(grep -c "APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for NET_CHECK_S/LOGD_IDLE_STOP"
+    [ "$(grep -c "APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP WIFI_SAVER_OFF KINDLE_SLIM" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for NET_CHECK_S/LOGD/WIFI_SAVER_OFF/KINDLE_SLIM"
     grep -q '^    NET_CHECK_S=0 ' "$b/lib/settings.sh" || fail "$h settings.sh: NET_CHECK_S should default to 0"
     grep -q '^    LOGD_IDLE_STOP=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: LOGD_IDLE_STOP should default to 1"
-    grep -q 'wifi\.idleoff' "$b/lib/cmd.sh" || fail "$h cmd.sh missing manual wifi state cleanup"
-    grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" && grep -q 'logd\.stopped' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
+    grep -q '^    WIFI_SAVER_OFF=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: WIFI_SAVER_OFF should default to 1"
+    grep -q '^    KINDLE_SLIM=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: KINDLE_SLIM should default to 1"
+    grep -q 'wifi\.idleoff' "$b/lib/cmd.sh" && grep -q 'wifi\.saveroff' "$b/lib/cmd.sh" || fail "$h cmd.sh missing manual wifi state cleanup"
+    grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" && grep -q 'logd\.stopped' "$b/stop.sh" && grep -q 'wifi\.saveroff' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
+    grep -q 'wifi_saver_off' "$b/lib/sleep.sh" && grep -q 'wifi_saver_wake' "$b/lib/sleep.sh" || fail "$h sleep.sh missing wifi_saver hooks"
+    grep -q 'FW_SLIM_SERVICES=' "$b/lib/framework.sh" && grep -q 'KINDLE_SLIM' "$b/lib/framework.sh" || fail "$h framework.sh missing KINDLE_SLIM"
+    grep -q 'dirty_writeback_centisecs' "$b/lib/memory.sh" && grep -q 'dirty_expire_centisecs' "$b/lib/memory.sh" || fail "$h memory.sh missing dirty writeback tuning"
     grep -q 'logd_idle_sync' "$b/lib/watchdog.sh" && grep -q 'diag\.busy' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing logd_idle_sync/diag.busy hooks"
 done
 
@@ -474,40 +479,56 @@ echo "$out_br" | grep -q '^WL1=10001,10002,10012,10014,$' || fail "BG_RESTRICT p
 echo "$out_br" | grep -q '^PASS2_DR=allow LIST2=com.tencent.weread.eink, WL10011=1$' || fail "BG_RESTRICT KEEPALIVE exempt failed: $out_br"
 echo "$out_br" | grep -q '^RESTORE_WR=allow PRE=ignore NP=disabled LIST_GONE=1$' || fail "BG_RESTRICT restore failed: $out_br"
 
-# 4b. CPU_GOV (5.x schedutil + freeze/thaw/stop lifecycle) and BOOST_KHZ=auto
-CGV=$T/cgv; mkdir -p "$CGV/sys/cpu0/cpufreq" "$CGV/sys/cpu1/cpufreq" "$CGV/w"
+# 4b. CPU_GOV (5.x tuned ondemand + schedutil fallback + freeze/thaw/stop lifecycle) and BOOST_KHZ=auto
+CGV=$T/cgv; mkdir -p "$CGV/sys/cpu0/cpufreq" "$CGV/sys/cpu1/cpufreq" "$CGV/sys/cpufreq/policy0/ondemand" "$CGV/sys/cpufreq/policy0/schedutil" "$CGV/w"
 for c in 0 1; do
-    echo "ondemand userspace powersave schedutil" > "$CGV/sys/cpu$c/cpufreq/scaling_available_frequencies"
     echo "ondemand userspace powersave schedutil" > "$CGV/sys/cpu$c/cpufreq/scaling_available_governors"
     echo "600000 1000000 1400000 1800000 2000000" > "$CGV/sys/cpu$c/cpufreq/scaling_available_frequencies"
     echo 2000000 > "$CGV/sys/cpu$c/cpufreq/cpuinfo_max_freq"
     echo ondemand > "$CGV/sys/cpu$c/cpufreq/scaling_governor"
 done
+echo 20000 > "$CGV/sys/cpufreq/policy0/ondemand/sampling_rate"
+echo 95 > "$CGV/sys/cpufreq/policy0/ondemand/up_threshold"
+echo 1 > "$CGV/sys/cpufreq/policy0/ondemand/sampling_down_factor"
+echo 0 > "$CGV/sys/cpufreq/policy0/ondemand/ignore_nice_load"
+echo 1000 > "$CGV/sys/cpufreq/policy0/schedutil/rate_limit_us"
 out_cgv=$(W="$CGV/w" X="$CGV/w" SYS="$CGV/w" CPUFREQ_ROOT="$CGV/sys" CPUFREQ_SYS="$CGV/sys/cpu0/cpufreq" sh -c '
     t() { :; }; lowmem_ram() { return 1; }
     . host/pw6/boot/lib/memory.sh
     . host/pw6/boot/lib/settings.sh
     CPU_UNAME_R=4.9.77-lab126; CPU_GOV=auto; cpu_gov_run_apply
-    echo "K49=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    echo "K49=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) sr49=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_rate)"
     CPU_UNAME_R=5.15.41-lab126; CPU_GOV=auto; cpu_gov_run_apply
-    echo "K515=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor),$(cat $CPUFREQ_ROOT/cpu1/cpufreq/scaling_governor)"
+    echo "K515=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor),$(cat $CPUFREQ_ROOT/cpu1/cpufreq/scaling_governor) sr=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_rate) up=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/up_threshold) df=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_down_factor) ign=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/ignore_nice_load)"
     cpu_gov_set powersave
     echo "FZ=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    # Simulate kernel resetting ondemand defaults when leaving ondemand for powersave
+    echo 20000 > "$CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_rate"
+    echo 95 > "$CPUFREQ_ROOT/cpufreq/policy0/ondemand/up_threshold"
     cpu_gov_restore
-    echo "THAW=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor)"
+    echo "THAW=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) sr=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_rate) up=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/up_threshold)"
     cpu_gov_run_restore
-    echo "STOP=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) LEFT=$([ -f $W/cpu_gov_run.state ] || [ -f $W/cpu_gov.state ] && echo 1 || echo 0)"
+    echo "STOP=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) sr=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/sampling_rate) up=$(cat $CPUFREQ_ROOT/cpufreq/policy0/ondemand/up_threshold) LEFT=$([ -f $W/cpu_gov_run.state ] || [ -f $W/cpu_gov.state ] || ls $W/cpu_gov_tune.* >/dev/null 2>&1 && echo 1 || echo 0)"
+    # Fallback to tuned schedutil when ondemand unavailable
+    echo "powersave schedutil" > "$CPUFREQ_ROOT/cpu0/cpufreq/scaling_available_governors"
+    echo "powersave schedutil" > "$CPUFREQ_ROOT/cpu1/cpufreq/scaling_available_governors"
+    CPU_GOV=auto; cpu_gov_run_apply
+    echo "FB_SC=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) rl=$(cat $CPUFREQ_ROOT/cpufreq/policy0/schedutil/rate_limit_us)"
+    cpu_gov_run_restore
+    echo "FB_RST=$(cat $CPUFREQ_ROOT/cpu0/cpufreq/scaling_governor) rl=$(cat $CPUFREQ_ROOT/cpufreq/policy0/schedutil/rate_limit_us)"
     BOOST_KHZ=auto; echo "B_AUTO=$(_gw_boost_khz)"
     BOOST_KHZ=0; echo "B_ZERO=$(_gw_boost_khz)"
     BOOST_KHZ=1000000; echo "B_EXACT=$(_gw_boost_khz)"
     echo 1000000 > "$CPUFREQ_SYS/cpuinfo_max_freq"; echo "600000 800000 1000000" > "$CPUFREQ_SYS/scaling_available_frequencies"
     BOOST_KHZ=auto; echo "B_SMALL=$(_gw_boost_khz)"
 ' 2>&1) || fail "CPU_GOV/BOOST_KHZ test crashed: $out_cgv"
-echo "$out_cgv" | grep -q '^K49=ondemand$' || fail "CPU_GOV=auto changed 4.9 governor: $out_cgv"
-echo "$out_cgv" | grep -q '^K515=schedutil,schedutil$' || fail "CPU_GOV=auto did not set schedutil on 5.15: $out_cgv"
+echo "$out_cgv" | grep -q '^K49=ondemand sr49=20000$' || fail "CPU_GOV=auto touched 4.9 governor/params: $out_cgv"
+echo "$out_cgv" | grep -q '^K515=ondemand,ondemand sr=80000 up=80 df=3 ign=1$' || fail "CPU_GOV=auto did not apply tuned ondemand on 5.15: $out_cgv"
 echo "$out_cgv" | grep -q '^FZ=powersave$' || fail "cpu_gov_set powersave failed: $out_cgv"
-echo "$out_cgv" | grep -q '^THAW=schedutil$' || fail "cpu_gov_restore lost schedutil: $out_cgv"
-echo "$out_cgv" | grep -q '^STOP=ondemand LEFT=0$' || fail "cpu_gov_run_restore failed: $out_cgv"
+echo "$out_cgv" | grep -q '^THAW=ondemand sr=80000 up=80$' || fail "cpu_gov_restore did not re-tune ondemand after powersave: $out_cgv"
+echo "$out_cgv" | grep -q '^STOP=ondemand sr=20000 up=95 LEFT=0$' || fail "cpu_gov_run_restore failed to restore ondemand params or clean state: $out_cgv"
+echo "$out_cgv" | grep -q '^FB_SC=schedutil rl=20000$' || fail "5.15 fallback to tuned schedutil failed: $out_cgv"
+echo "$out_cgv" | grep -q '^FB_RST=ondemand rl=1000$' || fail "fallback schedutil restore failed: $out_cgv"
 echo "$out_cgv" | grep -q '^B_AUTO=1400000$' || fail "BOOST_KHZ=auto did not pick 75pct OPP 1400000: $out_cgv"
 echo "$out_cgv" | grep -q '^B_ZERO=0$' || fail "BOOST_KHZ=0 broken: $out_cgv"
 echo "$out_cgv" | grep -q '^B_EXACT=1000000$' || fail "BOOST_KHZ=1000000 broken: $out_cgv"
@@ -808,5 +829,117 @@ out_wl=$(SYS="$WA_T/sys" W="$WA_T/w" X="$WA_T/x" VD="$WA_T/vd" LOG="$WA_T/log" W
 for pat in "WA_STOPPED=0" "WA_START=ok" "DIAG_BUSY=0 DIAG_STOPPED=0" "DIAG_START=ok"; do
     echo "$out_wl" | grep -q "^$pat\$" || fail "wa_adbstart/diag_save assertion '$pat' failed: $out_wl"
 done
+
+# ---- 8. WIFI_SAVER_OFF, KINDLE_SLIM, and vm_tune dirty writeback ----
+SW=$T/sw; mkdir -p "$SW/w" "$SW/x/ctl" "$SW/upstart" "$SW/bin"
+: > "$SW/upstart/audiomgrd.conf"; : > "$SW/upstart/phd.conf"; : > "$SW/upstart/platformmetricsd.conf"
+cat > "$SW/bin/lipc-hash-prop" <<'EOF'
+#!/bin/sh
+echo " wifi = (1)"
+EOF
+cat > "$SW/bin/lipc-get-prop" <<'EOF'
+#!/bin/sh
+echo 0
+EOF
+cat > "$SW/bin/lipc-set-prop" <<'EOF'
+#!/bin/sh
+echo "LIPC_SET $*" >> "$W/lipc.calls"
+exit 0
+EOF
+chmod +x "$SW/bin/lipc-"*
+cat > "$SW/tcp" <<'TCP'
+  sl  local_address rem_address   st tx_queue rx_queue
+TCP
+out_sw=$(W="$SW/w" X="$SW/x" VD="$SW" SYS="$SW" SWT="$SW" PATH="$SW/bin:$PATH" FW_UPSTART_DIR="$SW/upstart" WIFI_PROC_NET_TCP="$SW/tcp" sh -c '
+    LOG=$W/log; : > "$LOG"
+    . host/pw6/boot/lib/common.sh
+    W="$SWT/w"; X="$SWT/x"; VD="$SWT"; SYS="$SWT"
+    . host/pw6/boot/lib/memkeep.sh
+    . host/pw6/boot/lib/framework.sh
+    . host/pw6/boot/lib/settings.sh
+    lowmem() { return 1; }
+    lowmem_ram() { return 1; }
+    t() { echo "$*" >> "$LOG"; }
+    pkg_busy() { [ -f "$W/pkg.busy" ]; }
+    wifi_state() { cat "$W/wstate" 2>/dev/null || echo 1; }
+    wifi_set() { echo "SET $1" >> "$W/wset"; echo "$1" > "$W/wstate"; return 0; }
+
+    echo 1 > "$W/wstate"; : > "$W/wset"; echo saver > "$W/sleep.cur"
+    WIFI_SAVER_OFF=0; wifi_saver_off
+    echo "OFF0=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    WIFI_SAVER_OFF=1
+    # Guarded by SSH, adbfwd.id, adb.until, dl.active, pkg_busy, and wifi.idleoff
+    echo "   2: 2C1FA8C0:08AE 201FA8C0:C5C1 01" >> "$SWT/tcp"
+    wifi_saver_off; echo "SSH=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    grep -v "2C1FA8C0:08AE" "$SWT/tcp" > "$SWT/tcp.n" && mv -f "$SWT/tcp.n" "$SWT/tcp"
+    touch "$W/adb.until"; wifi_saver_off; rm -f "$W/adb.until"
+    touch "$W/pkg.busy"; wifi_saver_off; rm -f "$W/pkg.busy"
+    echo "GUARDS=$(wc -l < $W/wset | tr -d " ")"
+    # Manual off does not set wifi.saveroff
+    echo 0 > "$W/wstate"; wifi_saver_off
+    echo "MAN0=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    # Turns off when connected & unguarded, wakes only when active
+    echo 1 > "$W/wstate"; wifi_saver_off
+    echo "SAVER=$(cat $W/wstate),$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    wifi_saver_wake
+    echo "STILL_SAVER=$(cat $W/wstate),$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    echo active > "$W/sleep.cur"; wifi_saver_wake
+    echo "WAKE=$(cat $W/wstate),$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+
+    # KINDLE_SLIM gating in fw_services (must never stop minerva_service / minervad / platformmetricsd)
+    kindle_ui_mode() { echo freeze; }
+    KINDLE_SLIM=1; fw_services
+    case " $FW_SERVICES " in *" audiomgrd "*) echo "HAS_AUD" ;; *) echo "NO_AUD" ;; esac
+    case " $FW_SERVICES " in *" phd "*) echo "HAS_PHD" ;; *) echo "NO_PHD" ;; esac
+    case " $FW_SERVICES " in *" platformmetricsd "*) echo "BAD_PM" ;; *) echo "OK_PM" ;; esac
+    case " $FW_SERVICES " in *" minervad "*) echo "BAD_MV" ;; *) echo "OK_MV" ;; esac
+    case " $FW_SERVICES " in *" minerva_service "*) echo "BAD_MS" ;; *) echo "OK_MS" ;; esac
+    KINDLE_SLIM=0; fw_services
+    case " $FW_SERVICES " in *" audiomgrd "*) echo "BAD_KS0" ;; *) echo "OK_KS0" ;; esac
+
+    # settings_apply + settings_publish round-trip for WIFI_SAVER_OFF & KINDLE_SLIM
+    mkdir -p "$X/home"
+    settings_defaults; settings_publish
+    echo "PUB_DEF=$(grep -E "^(WIFI_SAVER_OFF|KINDLE_SLIM)=" $X/settings | tr "\n" ",")"
+    printf "WIFI_SAVER_OFF=0\nKINDLE_SLIM=0\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPLY0=$(grep -E "^(WIFI_SAVER_OFF|KINDLE_SLIM)=" $X/settings | tr "\n" ",")"
+    printf "WIFI_SAVER_OFF=bogus\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPLYB=$(grep -E "^(WIFI_SAVER_OFF|KINDLE_SLIM)=" $X/settings | tr "\n" ",")"
+    printf "WIFI_SAVER_OFF=default\nKINDLE_SLIM=default\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPLYD=$(grep -E "^(WIFI_SAVER_OFF|KINDLE_SLIM)=" $X/settings | tr "\n" ",")"
+
+    # wifi_restore_iface clears wifi.saveroff and restores wirelessEnable
+    vd_timeout() { shift; "$@"; }
+    touch "$W/wifi.saveroff"
+    wifi_restore_iface
+    echo "RST_SAVEOFF=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    grep -q "wirelessEnable 1" "$W/lipc.calls" && echo "RST_WE=ok"
+' 2>&1) || fail "WIFI_SAVER_OFF/KINDLE_SLIM test crashed: $out_sw"
+for pat in \
+    "OFF0=0" \
+    "SSH=0" \
+    "GUARDS=0" \
+    "MAN0=0" \
+    "SAVER=0,1" \
+    "STILL_SAVER=0,1" \
+    "WAKE=1,0" \
+    "HAS_AUD" \
+    "HAS_PHD" \
+    "OK_PM" \
+    "OK_MV" \
+    "OK_MS" \
+    "OK_KS0" \
+    "PUB_DEF=WIFI_SAVER_OFF=1,KINDLE_SLIM=1," \
+    "APPLY0=WIFI_SAVER_OFF=0,KINDLE_SLIM=0," \
+    "APPLYB=WIFI_SAVER_OFF=0,KINDLE_SLIM=0," \
+    "APPLYD=WIFI_SAVER_OFF=1,KINDLE_SLIM=1," \
+    "RST_SAVEOFF=0" \
+    "RST_WE=ok"; do
+    echo "$out_sw" | grep -q "^$pat\$" || fail "WIFI_SAVER_OFF/KINDLE_SLIM assertion '$pat' failed: $out_sw"
+done
+echo "$out_sw" | grep -qE "NO_AUD|NO_PHD|NO_PM|BAD_MS|BAD_KS0" && fail "KINDLE_SLIM service gating mismatch: $out_sw"
 
 echo "PASS kt7-power-slim"

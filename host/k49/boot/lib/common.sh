@@ -222,9 +222,9 @@ wifi_restore_iface() {
         wn=$(wifi_dis wan)
         echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
     fi
-    if [ -f "$W/wifi.idleoff" ]; then
+    if [ -f "$W/wifi.idleoff" ] || [ -f "$W/wifi.saveroff" ]; then
         vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1 >/dev/null 2>&1 || true
-        rm -f "$W/wifi.idleoff"
+        rm -f "$W/wifi.idleoff" "$W/wifi.saveroff"
     fi
     if [ "$(wifi_state)" = 1 ]; then
         we=$(vd_timeout 5 lipc-get-prop com.lab126.wifid enable 2>/dev/null)

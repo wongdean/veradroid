@@ -173,14 +173,14 @@ kmsg "container mounts released"
 [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh" && appprof_density_scrub >> $LOG 2>&1
 # the Kindle's own /mnt/base-us loop back to buffered I/O also on a stale-state stop (a crashed run must not leave it in
 # direct mode: the next start would see dio=1 already, not record it, and never restore it)
-[ -n "$STALE" ] && { rm -f $W/wifi.idleoff; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; ktch_boost_restore 2>/dev/null || true; cpu_gov_run_restore 2>/dev/null || true; type cpuctl_cleanup >/dev/null 2>&1 && cpuctl_cleanup 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; storage_umount; exit 0; }
+[ -n "$STALE" ] && { [ -f $W/wifi.saveroff ] && wifi_restore_iface 2>/dev/null || true; rm -f $W/wifi.idleoff $W/wifi.saveroff; loopdio_restore 2>/dev/null || true; lmk_kernel_restore 2>/dev/null || true; ksm_restore 2>/dev/null || true; ktch_boost_restore 2>/dev/null || true; cpu_gov_run_restore 2>/dev/null || true; type cpuctl_cleanup >/dev/null 2>&1 && cpuctl_cleanup 2>/dev/null || true; swapfile_off 2>/dev/null || true; rm -rf $W/kfb; storage_umount; exit 0; }
 readahead_restore 2>/dev/null || true
 loopdio_restore 2>/dev/null || true
 swapfile_off 2>/dev/null || true
 zram_restore
 wifi_ps_restore
 [ -z "$RS" ] && wifi_restore_iface
-rm -f $W/wifi.idleoff $W/cmdline $W/power.fifo
+rm -f $W/wifi.idleoff $W/wifi.saveroff $W/cmdline $W/power.fifo
 if [ -z "$RS" ] && [ -f "$W/fb0.rotate.orig" ]; then
     _fbr=$(cat "$W/fb0.rotate.orig" 2>/dev/null)
     [ -n "$_fbr" ] && [ -w /sys/class/graphics/fb0/rotate ] && echo "$_fbr" > /sys/class/graphics/fb0/rotate 2>/dev/null || true

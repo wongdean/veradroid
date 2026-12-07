@@ -693,17 +693,26 @@ wifi_ssh_busy() {
         END { exit !found }
     ' $_ws_f 2>/dev/null
 }
+_wifi_busy_guard() {
+    if [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || [ -f $W/adb.until ] || wifi_ssh_busy; then
+        return 0
+    fi
+    if [ -f $W/dl.active ]; then
+        _wi_dl=$(stat -c %Y "$W/dl.active" 2>/dev/null || stat -f %m "$W/dl.active" 2>/dev/null || echo 0)
+        [ $(( $(date +%s) - _wi_dl )) -lt 35 ] && return 0
+    fi
+    if type pkg_busy >/dev/null 2>&1 && pkg_busy; then
+        return 0
+    fi
+    return 1
+}
 wifi_idle_tick() {
     wifi_nonet_tick
     [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.idle; return 0; }
     type wifi_dev >/dev/null 2>&1 && type wifi_set >/dev/null 2>&1 || return 0
     [ -f $W/wifi.idleoff ] && return 0
-    if [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || wifi_ssh_busy; then
+    if _wifi_busy_guard; then
         rm -f $W/wifi.idle; return 0
-    fi
-    if [ -f $W/dl.active ]; then
-        _wi_dl=$(stat -c %Y "$W/dl.active" 2>/dev/null || stat -f %m "$W/dl.active" 2>/dev/null || echo 0)
-        [ $(( $(date +%s) - _wi_dl )) -lt 35 ] && { rm -f $W/wifi.idle; return 0; }
     fi
     wi_d=$(wifi_dev)
     [ -d "${WIFI_SYS_NET:-/sys/class/net}/$wi_d" ] || { rm -f $W/wifi.idle; return 0; }
@@ -733,5 +742,24 @@ wifi_idle_wake() {
     [ -f $W/wifi.idleoff ] || return 0
     rm -f $W/wifi.idleoff $W/wifi.idle
     type wifi_set >/dev/null 2>&1 && wifi_set 1 && t "wifi: back on (app switch after idle off)"
+    return 0
+}
+wifi_saver_off() {
+    [ "${WIFI_SAVER_OFF:-1}" = 1 ] || return 0
+    [ -f $W/wifi.saveroff ] || [ -f $W/wifi.idleoff ] && return 0
+    type wifi_set >/dev/null 2>&1 || return 0
+    _wifi_busy_guard && return 0
+    if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+        return 0
+    fi
+    [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] || return 0
+    wifi_set 0 && { touch $W/wifi.saveroff; t "wifi: saver on, turned off (will restore on wake)"; }
+    return 0
+}
+wifi_saver_wake() {
+    [ -f $W/wifi.saveroff ] || return 0
+    [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
+    rm -f $W/wifi.saveroff
+    type wifi_set >/dev/null 2>&1 && wifi_set 1 && t "wifi: restored on wake (after saver off)"
     return 0
 }

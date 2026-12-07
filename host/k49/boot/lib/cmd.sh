@@ -331,7 +331,7 @@ wifi_connect() {
         if [ "$(wifi_current)" = "$want" ] && [ "$(wifi_cm)" = CONNECTED ]; then ok=1; break; fi
     done
     if [ -n "$ok" ]; then
-        rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk
+        rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk
         t "wificonnect: connected after ${i}s"
         wifi_result ok=1 "essid=$hex"
     else
@@ -707,7 +707,7 @@ cmd_listen() {
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" 3>&- ;;   # bt map/swap/bridge、scan/list/bond/connect/disconnect/unbond/enable/disable（bt.sh，参数在那里校验）
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
         poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
-        wifi)    case "$a" in 0|1) rm -f $W/wifi.idleoff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set "$a"; status_write ;; esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
+        wifi)    case "$a" in 0|1) rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set "$a"; status_write ;; esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
         wifilist)    ( wifi_list ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;   # 参数在 wifi_connect 里校验（十六进制、没有控制字符）；新网络的密码另走管理请求 wifipsk
         wifiscan)    ( wifi_scan ) 3>&- & ;;

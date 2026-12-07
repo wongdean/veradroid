@@ -259,6 +259,7 @@ sleep_apply_body() { # saver | active
             fi
         fi
         type wifi_ps_restore >/dev/null 2>&1 && wifi_ps_restore
+        type wifi_saver_off >/dev/null 2>&1 && wifi_saver_off
         if [ "${sv:-0}" != 1 ] && [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && [ "$(sleep_state)" != active ]; then
             screensaver_show; sv=1
         fi
@@ -303,7 +304,11 @@ sleep_apply_body() { # saver | active
         # 休眠期间充电/耗电后 Android（healthd）刚解冻，不等 watchdog（最长 120s 轮询）：立即触发电池 uevent 并更新 ctl/status
         ( sleep 1; [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && { type status_write >/dev/null 2>&1 && status_write || { type status_bat_poke >/dev/null 2>&1 && status_bat_poke; }; } ) </dev/null >/dev/null 2>&1 3>&- &
         # 休眠期间 Wi-Fi 断过、重连（可能换了地址 / DNS）：等 Kindle 连上后从 Android 里查一次，不通就修（network.sh）
-        type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&-
+        if [ -f $W/wifi.saveroff ]; then
+            ( type wifi_saver_wake >/dev/null 2>&1 && wifi_saver_wake; type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&- ) </dev/null >/dev/null 2>&1 3>&- &
+        else
+            type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&-
+        fi
         sleep_test_note wake.ok ;;
     esac
 }
