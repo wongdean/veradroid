@@ -246,21 +246,44 @@ log_cap() {   # log_cap <文件> <字节>
     [ "$sz" -gt "$2" ] 2>/dev/null || return 0
     tail -c $(($2 / 2)) "$1" > "$1.tmp" 2>/dev/null && cat "$1.tmp" > "$1"; rm -f "$1.tmp"
 }
+# 滑动窗口重启预算：连续稳定运行 >=120s 后计数清零；30s 内闪崩 >=3 次时进入 30s 冷却，
+# 避免长跑几天后耗尽整次开机的 3 次固定配额而永久失去显示桥或触摸前端。
+_sup_budget_ok() {
+    _sb_name=$1
+    read -r _sb_now _ < "${WD_UPTIME:-/proc/uptime}" 2>/dev/null || _sb_now=0
+    _sb_now=${_sb_now%%.*}
+    case "$_sb_now" in ''|*[!0-9]*) _sb_now=0 ;; esac
+    _sb_n=$(cat "$W/$_sb_name.restarts" 2>/dev/null || echo 0)
+    _sb_t=$(cat "$W/$_sb_name.last_t" 2>/dev/null || echo 0)
+    case "$_sb_n" in ''|*[!0-9]*) _sb_n=0 ;; esac
+    case "$_sb_t" in ''|*[!0-9]*) _sb_t=0 ;; esac
+    if [ "$_sb_now" -lt "$_sb_t" ]; then
+        _sb_n=0
+        _sb_t=0
+    elif [ "$_sb_t" -gt 0 ] && [ $((_sb_now - _sb_t)) -ge 120 ]; then
+        _sb_n=0
+    fi
+    if [ "$_sb_n" -ge 3 ] && [ $((_sb_now - _sb_t)) -lt 30 ]; then
+        return 1
+    fi
+    _sb_n=$((_sb_n + 1))
+    echo "$_sb_n" > "$W/$_sb_name.restarts"
+    echo "$_sb_now" > "$W/$_sb_name.last_t"
+    return 0
+}
 helpers_supervise() {
     if [ -x "$VD/bin/veradroid-epd" ] && [ -f $W/epd.pid ] && ! alive $W/epd.pid; then
-        n=$(cat $W/epd.restarts 2>/dev/null || echo 0)
-        if [ "$n" -lt 3 ]; then
-            echo $((n + 1)) > $W/epd.restarts
-            t "display bridge (pid $(cat $W/epd.pid)) gone, restarting it ($((n + 1))/3); last log: $(tail -n 2 $W/epd.log 2>/dev/null | tr '\n' ' ')"
+        if _sup_budget_ok epd; then
+            n=$(cat $W/epd.restarts 2>/dev/null || echo 1)
+            t "display bridge (pid $(cat $W/epd.pid)) gone, restarting it (window #$n); last log: $(tail -n 2 $W/epd.log 2>/dev/null | tr '\n' ' ')"
             cp $W/epd.log $W/epd.log.crashed 2>/dev/null
             display_start; epd_send REDRAW
         fi
     fi
     if [ -f $W/input.pid ] && ! alive $W/input.pid && [ ! -f $W/frozen ]; then
-        n=$(cat $W/input.restarts 2>/dev/null || echo 0)
-        if [ "$n" -lt 3 ]; then
-            echo $((n + 1)) > $W/input.restarts
-            t "touch front end (pid $(cat $W/input.pid)) gone, restarting it ($((n + 1))/3); last log: $(tail -n 2 $W/input.log 2>/dev/null | tr '\n' ' ')"
+        if _sup_budget_ok input; then
+            n=$(cat $W/input.restarts 2>/dev/null || echo 1)
+            t "touch front end (pid $(cat $W/input.pid)) gone, restarting it (window #$n); last log: $(tail -n 2 $W/input.log 2>/dev/null | tr '\n' ' ')"
             cp $W/input.log $W/input.log.crashed 2>/dev/null
             if input_touch_start; then
                 # 容器里的 /dev/input/event0、event1 是开机时绑进去的；Android 的 EventHub 在旧设备挂断时把它们删了，

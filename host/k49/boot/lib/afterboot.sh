@@ -360,20 +360,15 @@ after_boot() {
     AB_ONCE=
     [ -n "$ABV" ] && [ "$(cat $ABM 2>/dev/null)" = "$ABV" ] || AB_ONCE=1
     if [ -n "$AB_ONCE" ]; then
-        # AOSP crash dialogs (e.g. a transient media provider restart) cover the e-ink UI.
-        adb_sh 'settings put global hide_error_dialogs 1; settings put global show_first_crash_dialog 0; settings put global show_restart_in_crash_dialog 0' >/dev/null 2>&1
-        # 系统里没有开机向导（Provision）：不标记“已完成设置”时 HOME 键被忽略（user setup is in progress）、快捷设置受限
-        adb_sh 'settings put global device_provisioned 1; settings put secure user_setup_complete 1' >/dev/null 2>&1
-        # 允许“未知来源”：系统里没有“设置”应用，这个开关用户打不开。关着时 Android 里的一切安装（应用自己的更新、浏览器
-        # 下载后点开、文件管理器点 APK）都被软件包安装程序拦下：“出于安全考虑，您的手机已设置为禁止安装来源不明的应用”，
-        # 点“设置”也没反应（用户说的“更新应用没权限”；一台 PW6 测试机上 0.94 实测，打开后同一个更新在安装程序里正常装上）。
-        adb_sh 'settings put secure install_non_market_apps 1' >/dev/null 2>&1
-        # 用不到的后台服务：通知排序助手常驻约 37 MB；并关闭云备份与后台扫描省电（参考文石 Go 6 Gen 2）
-        adb_sh 'pm disable-user --user 0 android.ext.services; settings put secure backup_enabled 0; settings put global wifi_scan_always_enabled 0' >/dev/null 2>&1
+        # 将版本首次开机的 settings/pm 一次性写入合并为单次 adb_sh，减少容器进入与 JVM 启停开销（含防弹窗、向导标志、未知来源安装、后台服务与扫描关闭）。
+        _ab_once_cmd='settings put global hide_error_dialogs 1; settings put global show_first_crash_dialog 0; settings put global show_restart_in_crash_dialog 0; settings put global device_provisioned 1; settings put secure user_setup_complete 1; settings put secure install_non_market_apps 1; pm disable-user --user 0 android.ext.services; settings put secure backup_enabled 0; settings put global wifi_scan_always_enabled 0'
+        _ab_low=0
         if lowmem; then
-            adb_sh 'for p in com.android.printspooler com.android.managedprovisioning com.android.companiondevicesupport com.android.bookmarkprovider com.android.providers.calendar com.android.calendar com.android.sharedstoragebackup com.android.camera2 com.android.gallery3d; do pm disable-user --user 0 $p >/dev/null 2>&1; done; settings put global wifi_scan_always_enabled 0; setprop dalvik.vm.heapgrowthlimit 128m; setprop dalvik.vm.heapsize 192m' >/dev/null 2>&1 || true
-            t "low-ram: disabled extra pkgs"
+            _ab_low=1
+            _ab_once_cmd="${_ab_once_cmd}; for p in com.android.printspooler com.android.managedprovisioning com.android.companiondevicesupport com.android.bookmarkprovider com.android.providers.calendar com.android.calendar com.android.sharedstoragebackup com.android.camera2 com.android.gallery3d; do pm disable-user --user 0 \$p >/dev/null 2>&1; done; setprop dalvik.vm.heapgrowthlimit 128m; setprop dalvik.vm.heapsize 192m"
         fi
+        adb_sh "$_ab_once_cmd" >/dev/null 2>&1 || true
+        [ "$_ab_low" = 1 ] && t "low-ram: disabled extra pkgs"
     fi
     # 低内存机型（< 700MB）首次开机归零系统动画，避免 60Hz 过渡动画白烧 CPU；仅首次执行且不覆盖用户手动覆写
     if lowmem_ram && [ ! -f "$SYS/data/.vd-anim-zero" ]; then

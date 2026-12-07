@@ -232,9 +232,9 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         framework_stop
         input_grab
         android_thaw
-        # 显示桥 / 触摸前端每次开机最多自动重启 3 次（watchdog.sh）：开着几天的 Android 用完了次数，屏幕就永远停住。解冻时重新计数，
+        # 显示桥 / 触摸前端采取滑动窗口重启（watchdog.sh）：解冻或冷启动时重新计数，
         # 显示桥没了马上拉起来（不等看门狗的下一轮）
-        rm -f $W/epd.restarts $W/input.restarts
+        rm -f $W/epd.restarts $W/input.restarts $W/epd.last_t $W/input.last_t
         [ -x "$VD/bin/veradroid-epd" ] && ! alive $W/epd.pid && { t "thaw: display bridge was gone, starting it"; display_start; }
         perf_mark "thaw: android thawed"
         type lock_reset_check >/dev/null 2>&1 && { lock_reset_check; lock_request; }
@@ -335,7 +335,7 @@ framework_stop || { t "cannot pause kindle ui"; vd_notice "VeraDroid：没能暂
 [ -x "$FBINK" ] || { t "no fbink; continuing with framebuffer/eips fallback"; FBINK=; }
 display_prepare
 touch $X/ctl/sleep       # 开机画面期间，显示桥不画 Android 的帧（开机完成后 splash_end 放开）
-rm -f $W/epd.restarts $W/input.restarts   # watchdog.sh helpers_supervise：每次开机各最多重启 3 次
+rm -f $W/epd.restarts $W/input.restarts $W/epd.last_t $W/input.last_t   # watchdog.sh helpers_supervise：滑动窗口重启预算
 display_start
 settings_publish
 type appprof_publish >/dev/null 2>&1 && appprof_publish   # 每个应用的显示设置：合并表给桌面看（/dev/kfb/appprof）

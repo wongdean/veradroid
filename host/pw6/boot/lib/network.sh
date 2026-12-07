@@ -86,15 +86,15 @@ hostnet_write() {
     gw=$(ip route 2>/dev/null | awk '$1 == "default" { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
     [ -n "$dev" ] || dev=wlan0
     addr=$(ip -4 addr show dev "$dev" 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
+    _hn_tmp="$X/.hostnet.tmp.$$"
     {
         echo "iface=$dev"
         [ -n "$addr" ] && echo "addr=$addr"
         [ -n "$gw" ] && echo "gw=$gw"
         for d in $ANDROID_DNS; do echo "dns=$d"; done
         # 只要 IPv4：以前的 [0-9.]* 把 IPv6 的 "240c::6666" 截成了 "240"（用户诊断 的 dns=240）
-        sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/dns=\1/p' "$(readlink -f /etc/resolv.conf)" 2>/dev/null
-    } > $X/hostnet
-    chmod 644 $X/hostnet
+        sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/dns=\1/p' "$(readlink -f /etc/resolv.conf)" 2>/dev/null || true
+    } > "$_hn_tmp" && chmod 644 "$_hn_tmp" && mv -f "$_hn_tmp" "$X/hostnet" || { rm -f "$_hn_tmp" 2>/dev/null; return 1; }
     t "net: host network for android: $(tr '\n' ' ' < $X/hostnet)"
 }
 

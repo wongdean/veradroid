@@ -8,6 +8,7 @@ trap 'rm -rf "$T"' EXIT
 
 # ---- 1. Cross-bundle parity & Decision 3a checks ----
 cmp -s host/pw6/boot/lib/network.sh host/k49/boot/lib/network.sh || fail "pw6/k49 network.sh differ"
+cmp -s host/pw6/boot/lib/afterboot.sh host/k49/boot/lib/afterboot.sh || fail "pw6/k49 afterboot.sh differ"
 cmp -s host/pw6/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh || fail "pw6/k49 sleep.sh differ"
 cmp -s host/pw6/boot/lib/freeze.sh host/k49/boot/lib/freeze.sh || fail "pw6/k49 freeze.sh differ"
 for h in k49 legacy; do
@@ -46,6 +47,10 @@ for h in pw6 k49 legacy; do
     grep -q 'FW_SLIM_SERVICES=' "$b/lib/framework.sh" && grep -q 'KINDLE_SLIM' "$b/lib/framework.sh" || fail "$h framework.sh missing KINDLE_SLIM"
     grep -q 'dirty_writeback_centisecs' "$b/lib/memory.sh" && grep -q 'dirty_expire_centisecs' "$b/lib/memory.sh" || fail "$h memory.sh missing dirty writeback tuning"
     grep -q 'logd_idle_sync' "$b/lib/watchdog.sh" && grep -q 'diag\.busy' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing logd_idle_sync/diag.busy hooks"
+    grep -q '^_sup_budget_ok()' "$b/lib/watchdog.sh" && grep -q '_sup_budget_ok epd' "$b/lib/watchdog.sh" && grep -q '_sup_budget_ok input' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing sliding-window supervision"
+    grep -q 'epd\.last_t \$W/input\.last_t' "host/$h/boot/veradroid.sh" && grep -q 'epd\.last_t' "$b/stop.sh" && grep -q 'input\.last_t' "$b/stop.sh" || fail "$h missing last_t cleanup"
+    grep -q '\.hostnet\.tmp\.\$\$' "$b/lib/network.sh" || fail "$h network.sh missing atomic hostnet write"
+    grep -q '_ab_once_cmd=' "$b/lib/afterboot.sh" || fail "$h afterboot.sh missing batched AB_ONCE"
 done
 
 # ---- 2. KSM gating & WeRead fg OOM protect cache (memory.sh) ----
@@ -1021,6 +1026,144 @@ for pat in \
     "LIVE_WS0=0,0" \
     "LIVE_WS1=0,1"; do
     echo "$out_ad" | grep -q "^$pat\$" || fail "telblock assertion '$pat' failed: $out_ad"
+done
+
+# ---- 12. Sliding-window supervision, atomic hostnet_write, and batched AB_ONCE ----
+SB=$T/sup
+mkdir -p "$SB/w" "$SB/vd/bin" "$SB/r/etc" "$SB/x"
+printf '#!/bin/sh\nexit 0\n' > "$SB/vd/bin/veradroid-epd"
+chmod +x "$SB/vd/bin/veradroid-epd"
+out_sb=$(W="$SB/w" VD="$SB/vd" X="$SB/x" SB="$SB" sh -c '
+    LOG=$W/log; : > "$LOG"
+    t() { echo "$*" >> "$LOG"; }
+    alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+    display_start() { echo "DISP" >> "$SB/calls"; sleep 5 >/dev/null 2>&1 & echo $! > "$W/epd.pid"; }
+    epd_send() { echo "EPD $*" >> "$SB/calls"; }
+    . host/pw6/boot/lib/watchdog.sh
+
+    WD_UPTIME=$SB/up
+    # Burst of 3 crashes within <30s -> restarted 3 times, 4th blocked by 30s cooldown
+    echo "10.00 1" > "$WD_UPTIME"; echo 999999 > "$W/epd.pid"
+    helpers_supervise; p1=$(cat "$W/epd.pid"); kill "$p1" 2>/dev/null; wait "$p1" 2>/dev/null || true
+    echo "15.00 1" > "$WD_UPTIME"
+    helpers_supervise; p2=$(cat "$W/epd.pid"); kill "$p2" 2>/dev/null; wait "$p2" 2>/dev/null || true
+    echo "20.00 1" > "$WD_UPTIME"
+    helpers_supervise; p3=$(cat "$W/epd.pid"); kill "$p3" 2>/dev/null; wait "$p3" 2>/dev/null || true
+    echo "25.00 1" > "$WD_UPTIME"
+    helpers_supervise
+    echo "COOLDOWN=$(grep -c "^DISP$" "$SB/calls"),$(cat "$W/epd.restarts")"
+
+    # After 30s cooldown (<120s), retry recovers without giving up forever
+    echo "55.00 1" > "$WD_UPTIME"
+    helpers_supervise; p4=$(cat "$W/epd.pid"); kill "$p4" 2>/dev/null; wait "$p4" 2>/dev/null || true
+    echo "RECOVER=$(grep -c "^DISP$" "$SB/calls"),$(cat "$W/epd.restarts"),$(grep -c "^EPD REDRAW$" "$SB/calls")"
+
+    # >=120s healthy runtime resets window counter back to #1
+    echo "200.00 1" > "$WD_UPTIME"
+    helpers_supervise; p5=$(cat "$W/epd.pid"); kill "$p5" 2>/dev/null; wait "$p5" 2>/dev/null || true
+    echo "RESET=$(cat "$W/epd.restarts")"
+
+    # Corrupt/clock-regressed budget files recover cleanly without wedge
+    echo "garbage" > "$W/input.restarts"; echo "99999" > "$W/input.last_t"
+    _sup_budget_ok input
+    echo "SANITY=$?,$(cat "$W/input.restarts"),$(cat "$W/input.last_t")"
+
+    # Atomic hostnet_write: writes 0644, filters IPv6, leaves zero tmp files, handles missing resolv.conf
+    . host/pw6/boot/lib/network.sh
+    ip() {
+        case "$*" in
+            route) printf "default via 192.168.1.1 dev wlan0\n" ;;
+            "-4 addr show dev wlan0") printf "    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0\n" ;;
+        esac
+    }
+    mkdir -p "$SB/etc"
+    printf "nameserver 240c::6666\nnameserver 1.1.1.1\n" > "$SB/etc/resolv.conf"
+    readlink() { [ "$2" = /etc/resolv.conf ] && { echo "$SB/etc/resolv.conf"; return 0; }; command readlink "$@"; }
+    ANDROID_DNS="223.5.5.5"
+    hostnet_write
+    echo "HN_RC=$?"
+    echo "HN_DNS=$(grep "^dns=" "$X/hostnet" | tr "\n" ",")"
+    echo "HN_TMP=$(ls -A "$X" | grep -c "\.hostnet\.tmp" || true)"
+    echo "HN_PERM=$(ls -l "$X/hostnet" | cut -c1-10)"
+    rm -f "$SB/etc/resolv.conf"
+    hostnet_write
+    echo "HN_NORES=$?"
+' 2>&1) || fail "watchdog/hostnet test crashed: $out_sb"
+for pat in \
+    "COOLDOWN=3,3" \
+    "RECOVER=4,4,4" \
+    "RESET=1" \
+    "SANITY=0,1,200" \
+    "HN_RC=0" \
+    "HN_DNS=dns=223.5.5.5,dns=1.1.1.1," \
+    "HN_TMP=0" \
+    "HN_PERM=-rw-r--r--" \
+    "HN_NORES=0"; do
+    echo "$out_sb" | grep -q "^$pat\$" || fail "watchdog/hostnet assertion '$pat' failed: $out_sb"
+done
+
+# Batched AB_ONCE round-trip count across pw6 and legacy after_boot
+for h_ab in pw6 legacy; do
+    for lm_flag in 1 0; do
+        AB=$T/ab_${h_ab}_${lm_flag}
+        mkdir -p "$AB/w" "$AB/x/ctl" "$AB/sys/data/system/users/0" "$AB/sys/data/media/0" "$AB/vd/state"
+        echo "v-test" > "$AB/sys/version"
+        printf '%s\n' '<setting name="show_ime_with_hard_keyboard" value="1" />' > "$AB/sys/data/system/users/0/settings_secure.xml"
+        printf '[1] epd: 1072x1448+0+0 mode=1 wfm=2 full=1 anim=0 -> 0 (1 ms)\n' > "$AB/w/epd.log"
+        : > "$AB/sys/data/system/packages.list"
+        out_ab=$(W="$AB/w" X="$AB/x" SYS="$AB/sys" VD="$AB/vd" LOG="$AB/log" AB="$AB" LM="$lm_flag" HAB="$h_ab" sh -c '
+            : > "$LOG"; touch "$AB/x/ctl/booted"
+            t() { echo "$*" >> "$LOG"; }
+            cut() { case "$*" in */proc/uptime*) echo 100 ;; *) command cut "$@" ;; esac; }
+            awk() { case "$*" in */proc/meminfo*) echo 1048576 ;; *) command awk "$@" ;; esac; }
+            binder_repair() { return 0; }
+            boot_data_check() { return 0; }
+            docs_verify() { return 0; }
+            klib_rw() { return 0; }
+            media_rw() { return 0; }
+            media_verify() { return 0; }
+            epd_send() { return 0; }
+            slim_after_boot() { return 0; }
+            weread_xlog_tmpfs() { return 0; }
+            unknown_sources_allow() { return 0; }
+            proc_limit_apply() { return 0; }
+            lmk_tune() { return 0; }
+            trust_unlock() { return 0; }
+            upload_dir_fix() { return 0; }
+            appdata_owner_fix() { return 0; }
+            saver_dir_fix() { return 0; }
+            home_aot() { return 0; }
+            dns_apply() { return 0; }
+            pkg_installed() { return 1; }
+            lowmem() { return "$LM"; }
+            lowmem_ram() { return 1; }
+            heap_values() { echo "128m 256m"; }
+            touch "$AB/sys/data/.vd-anim-zero"
+            sleep 10 >/dev/null 2>&1 & P=$!; echo "$P" > "$AB/w/pid"
+            . "host/$HAB/boot/lib/afterboot.sh"
+            adb_sh() {
+                echo "$*" >> "$AB/adb.calls"
+                case "$*" in
+                    *__BOOT__*) echo "__BOOT__ __MC_STOP__" ;;
+                    *boot_completed*) echo 1 ;;
+                esac
+                return 0
+            }
+            ab_stopping() { return 0; }
+            after_boot
+            ab_cnt=$(grep -c "hide_error_dialogs" "$AB/adb.calls" || true)
+            has_low=$(grep -c "com.android.printspooler" "$AB/adb.calls" || true)
+            grep "hide_error_dialogs" "$AB/adb.calls" | sh -n && syn_ok=1 || syn_ok=0
+            : > "$AB/adb.calls"
+            after_boot
+            ab_cnt2=$(grep -c "hide_error_dialogs" "$AB/adb.calls" || true)
+            kill "$P" 2>/dev/null; wait "$P" 2>/dev/null || true
+            echo "AB_CALLS=$ab_cnt LOW=$has_low SYN=$syn_ok AB2=$ab_cnt2 MARK=$(cat "$AB/sys/data/.vd-afterboot" 2>/dev/null) MS=${MEDIA_STOPPED:-0}"
+        ' 2>&1) || fail "after_boot ($h_ab lm=$lm_flag) test crashed: $out_ab"
+        want_low=$([ "$lm_flag" = 0 ] && echo 1 || echo 0)
+        want_ms=$([ "$h_ab" = legacy ] && echo 1 || echo 0)
+        echo "$out_ab" | grep -q "^AB_CALLS=1 LOW=$want_low SYN=1 AB2=0 MARK=v-test MS=$want_ms\$" || fail "after_boot ($h_ab lm=$lm_flag) assertion failed: $out_ab"
+    done
 done
 
 echo "PASS kt7-power-slim"
