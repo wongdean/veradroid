@@ -21,12 +21,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -34,6 +36,15 @@
 
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 385   /* ARM EABI */
+#endif
+#ifndef __NR_getdents64
+#define __NR_getdents64 217     /* ARM EABI */
+#endif
+#ifndef __NR_gettid
+#define __NR_gettid 224         /* ARM EABI */
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 040000
 #endif
 #define VD_MFD_CLOEXEC 1U
 #define VD_O_LARGEFILE 0400000
@@ -61,16 +72,30 @@ static inline void set_fake(int fd, int on)
  * memfd), so inside the zygote itself /dev/ashmem stays "not found" like before. Apps are forked from it and renamed
  * (setArgV0) before any of their own code runs, so they get the working version.
  */
-static int in_zygote(void)
+static int read_self_cmdline(char *buf, size_t cap)
 {
-    char buf[48];
+    if (!buf || cap < 2) return 0;
     int fd = (int)syscall(__NR_openat, AT_FDCWD, "/proc/self/cmdline", O_RDONLY | VD_O_LARGEFILE, 0);
     if (fd < 0) return 0;
-    ssize_t n = (ssize_t)syscall(__NR_read, fd, buf, sizeof(buf) - 1);
+    ssize_t n = (ssize_t)syscall(__NR_read, fd, buf, cap - 1);
     syscall(__NR_close, fd);
     if (n <= 0) return 0;
     buf[n] = 0;
-    return !strncmp(buf, "zygote", 6) || !strncmp(buf, "/system/bin/app_process", 23) || !strncmp(buf, "-Xzygote", 8);
+    return 1;
+}
+
+static int is_zygote_cmd(const char *buf)
+{
+    return !buf || !buf[0] || buf[0] == '<' || !strcmp(buf, "main") ||
+           !strncmp(buf, "zygote", 6) ||
+           !strncmp(buf, "/system/bin/app_process", 23) ||
+           !strncmp(buf, "-Xzygote", 8);
+}
+
+static int in_zygote(void)
+{
+    char buf[48];
+    return read_self_cmdline(buf, sizeof(buf)) && is_zygote_cmd(buf);
 }
 
 static int open_ashmem(int flags)
@@ -110,10 +135,15 @@ static int is_qtaguid_ctrl(const char *p)
     return p && p[0] == '/' && p[1] == 'p' && !strcmp(p, "/proc/net/xt_qtaguid/ctrl");
 }
 
+static void vd_weread_tick(void);
+static int vd_proc_role(void);
+static int telblock_enabled(void);
+
 static int do_openat(int dirfd, const char *path, int flags, mode_t mode)
 {
     if (is_ashmem_path(path)) return open_ashmem(flags);
     if (is_qtaguid_ctrl(path)) { errno = ENOENT; return -1; }
+    if (vd_proc_role() > 0 && telblock_enabled()) vd_weread_tick();
     return (int)syscall(__NR_openat, dirfd, path, flags | VD_O_LARGEFILE, mode);
 }
 
@@ -471,6 +501,7 @@ int fallocate64(int fd, int mode, off64_t offset, off64_t len)
  * VDSHIM_DATA_ROOT overrides "/data" for the root-relative rules (tests only).
  */
 static const char *g_fastio_flag_path = NULL;
+static const char *g_telblock_flag_path = NULL;
 static const char *g_data_root = "/data";
 
 /* VDSHIM-POLICY-BEGIN (pure functions, extracted by tests/fsync-policy-test.sh) */
@@ -483,6 +514,69 @@ static int vd_endswith(const char *s, size_t n, const char *suf)
 static int vd_startswith(const char *s, const char *pfx)
 {
     return strncmp(s, pfx, strlen(pfx)) == 0;
+}
+
+static int vd_ci_eq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+/* Process role for non-transient cmdlines: 2 = WeRead, 1 = other user/reader app, 0 = system/native/test. */
+static int vd_proc_role_for_cmd(const char *buf)
+{
+    if (!buf || !buf[0]) return 0;
+    if (!strncmp(buf, "com.tencent.weread", 18)) return 2;
+    if (buf[0] == '/' || buf[0] == '.' || !strchr(buf, '.')) return 0;
+    if (!strncmp(buf, "com.android.", 12) || !strncmp(buf, "com.veradroid.", 14) ||
+        !strncmp(buf, "android.", 8) || !strncmp(buf, "com.google.android.", 19))
+        return 0;
+    return 1;
+}
+
+/* 1 = telemetry / crash-report domain to block for reader apps, 0 = allow. */
+static int vd_is_blocked_tel_host(const char *node)
+{
+    static const char *const blocked[] = {
+        /* WeRead / Tencent telemetry, BusReport, RMonitor, RDelivery (never content/auth/dict) */
+        "bugly.qq.com", "bugly.qcloud.com", "astat.bugly.cros.wr.pvp.net",
+        "android.rqd.qq.com", "tpns.tencent.com", "beacon.qq.com",
+        "monitor.uu.qq.com", "rmonitor.qq.com", "h.trace.qq.com",
+        "oss.weread.qq.com", "rdelivery.qq.com", "rconfig.qq.com",
+        /* Third-party reader SDK telemetry / analytics / crash reporting */
+        "umeng.com", "umengcloud.com", "tenddata.com", "cpatrk.net",
+        "sensorsdata.cn", "applog.snssdk.com", "log.snssdk.com",
+        "mon.snssdk.com", "monsetting.toutiao.com",
+        "toblog.ctobsnssdk.com", "tobapplog.ctobsnssdk.com",
+        "tracking.miui.com", "app-measurement.com",
+        "firebase-settings.crashlytics.com", "crashlyticsreports-pa.googleapis.com"
+    };
+    if (!node || !node[0]) return 0;
+    size_t nlen = strlen(node);
+    while (nlen > 0 && node[nlen - 1] == '.') nlen--;
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        size_t blen = strlen(blocked[i]);
+        if (nlen == blen && vd_ci_eq(node, blocked[i], blen)) return 1;
+        if (nlen > blen && node[nlen - blen - 1] == '.' &&
+            vd_ci_eq(node + nlen - blen, blocked[i], blen)) return 1;
+    }
+    return 0;
+}
+
+/* Target nice for background telemetry / log-flush threads inside WeRead; 999 = leave untouched. */
+static int vd_match_demote_nice(const char *comm)
+{
+    if (!comm || !comm[0]) return 999;
+    if (!strcmp(comm, "Profile Saver")) return 15;
+    if (!strcmp(comm, "autoflush") || vd_startswith(comm, "Bugly") ||
+        vd_startswith(comm, "WRTimeReport") || vd_startswith(comm, "RMonitor"))
+        return 19;
+    return 999;
 }
 
 /* 1 = the fsync may be skipped (cache / temp / log / regenerable file), 0 = keep it real.
@@ -539,43 +633,236 @@ static int vd_fsync_lowvalue(const char *path, const char *root)
 #define FASTIO_SELECTIVE 1
 #define FASTIO_ALL 2
 
+struct vd_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[256];
+};
+
+static volatile int g_wr_checked = 0;
+static volatile int g_wr_proc = 0;
+static volatile long g_thr_last_sec = -100;
+
 __attribute__((constructor))
 static void vdshim_init(void)
 {
     const char *env = getenv("VDSHIM_FASTIO_FLAG");
     g_fastio_flag_path = (env && env[0]) ? env : NULL;
+    env = getenv("VDSHIM_TELBLOCK_FLAG");
+    g_telblock_flag_path = (env && env[0]) ? env : NULL;
     env = getenv("VDSHIM_DATA_ROOT");
     if (env && env[0] == '/') g_data_root = env;
+}
+
+static long vd_mono_sec(void)
+{
+    struct timespec ts;
+    return (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? (long)ts.tv_sec : 0;
+}
+
+static int vd_read_flag_char(const char *path, char *out)
+{
+    char c = 0;
+    int fd = (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | 02000000 /* O_CLOEXEC */, 0);
+    if (fd < 0) return -1;
+    if ((int)syscall(__NR_read, fd, &c, 1) <= 0) c = 0;
+    syscall(__NR_close, fd);
+    if (out) *out = c;
+    return 0;
 }
 
 static int fastio_read_mode(const char *path)
 {
     char c = 0;
-    int fd = (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | 02000000 /* O_CLOEXEC */, 0);
-    if (fd < 0) return FASTIO_OFF;
-    if ((int)syscall(__NR_read, fd, &c, 1) < 0) c = 0;
-    syscall(__NR_close, fd);
+    if (vd_read_flag_char(path, &c) < 0) return FASTIO_OFF;
     return c == '2' ? FASTIO_ALL : FASTIO_SELECTIVE;
+}
+
+static int telblock_read_flag(const char *path)
+{
+    char c = 0;
+    if (vd_read_flag_char(path, &c) < 0) return 0;
+    return c != '0';
+}
+
+struct vd_flag_cache {
+    volatile long last_sec;
+    volatile int value;
+};
+
+static int vd_cached_eval(struct vd_flag_cache *fc, int (*fn)(const char *), const char *arg)
+{
+    long now = vd_mono_sec();
+    if (fc->last_sec == -100 || now - fc->last_sec >= 10 || now < fc->last_sec) {
+        fc->value = fn(arg);
+        fc->last_sec = now;
+    }
+    return fc->value;
+}
+
+static int telblock_default_probe(const char *path)
+{
+    return ((int)syscall(__NR_faccessat, AT_FDCWD, path, F_OK, 0) == 0) ? 0 : 1;
 }
 
 static int fastio_mode(void)
 {
-    int saved = errno, m;
-    if (g_fastio_flag_path) {
-        m = fastio_read_mode(g_fastio_flag_path);
-        errno = saved;
-        return m;
-    }
-    static volatile long last_sec = -100;
-    static volatile int cached = 0;
-    struct timespec ts;
-    long now = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? (long)ts.tv_sec : 0;
-    if (last_sec == -100 || now - last_sec >= 10 || now < last_sec) {
-        cached = fastio_read_mode("/dev/kfb/fastio");
-        last_sec = now;
+    static struct vd_flag_cache cache = { -100, 0 };
+    int saved = errno;
+    int m = g_fastio_flag_path ? fastio_read_mode(g_fastio_flag_path)
+                               : vd_cached_eval(&cache, fastio_read_mode, "/dev/kfb/fastio");
+    errno = saved;
+    return m;
+}
+
+/* Telemetry block + thread demotion: default ON unless /dev/kfb/notelblock exists (or VDSHIM_TELBLOCK_FLAG is '0'/absent). */
+static int telblock_enabled(void)
+{
+    static struct vd_flag_cache cache = { -100, 1 };
+    int saved = errno;
+    int on = g_telblock_flag_path ? telblock_read_flag(g_telblock_flag_path)
+                                  : vd_cached_eval(&cache, telblock_default_probe, "/dev/kfb/notelblock");
+    errno = saved;
+    return on;
+}
+
+static int vd_proc_role(void)
+{
+    if (__atomic_load_n(&g_wr_checked, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_wr_proc, __ATOMIC_RELAXED);
+    int saved = errno;
+    char buf[64];
+    int role = 0;
+    if (read_self_cmdline(buf, sizeof(buf))) {
+        if (is_zygote_cmd(buf)) {
+            errno = saved;
+            return 0;
+        }
+        role = vd_proc_role_for_cmd(buf);
+        __atomic_store_n(&g_wr_proc, role, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_wr_checked, 1, __ATOMIC_RELEASE);
     }
     errno = saved;
-    return cached;
+    return role;
+}
+
+static int vd_parse_tid(const char *name)
+{
+    if (!name || !name[0]) return -1;
+    int v = 0, len = 0;
+    for (int i = 0; name[i]; i++) {
+        if (++len > 9 || name[i] < '0' || name[i] > '9') return -1;
+        v = v * 10 + (name[i] - '0');
+    }
+    return v > 0 ? v : -1;
+}
+
+static int vd_read_tid_comm(int tid, char *comm, size_t cap)
+{
+    if (tid <= 0 || !comm || cap < 2) return 0;
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    int cfd = (int)syscall(__NR_openat, AT_FDCWD, path, O_RDONLY | VD_O_LARGEFILE, 0);
+    if (cfd < 0) return 0;
+    ssize_t r = (ssize_t)syscall(__NR_read, cfd, comm, cap - 1);
+    syscall(__NR_close, cfd);
+    if (r <= 0) return 0;
+    comm[r] = 0;
+    if (comm[r - 1] == '\n') comm[r - 1] = 0;
+    return 1;
+}
+
+static int vd_real_setpriority(int which, int who, int prio)
+{
+    static int (*real_fn)(int, int, int);
+    if (!real_fn) real_fn = (int (*)(int, int, int))dlsym(RTLD_NEXT, "setpriority");
+    if (real_fn) return real_fn(which, who, prio);
+    errno = ENOSYS;
+    return -1;
+}
+
+#ifdef __GLIBC__
+int setpriority(__priority_which_t which, id_t who, int prio)
+#else
+int setpriority(int which, int who, int prio)
+#endif
+{
+    if ((int)which == PRIO_PROCESS && vd_proc_role() > 0 && telblock_enabled()) {
+        int saved = errno;
+        vd_weread_tick();
+        int tid = (who == 0) ? (int)syscall(__NR_gettid) : (int)who;
+        char comm[32];
+        if (vd_read_tid_comm(tid, comm, sizeof(comm))) {
+            int target = vd_match_demote_nice(comm);
+            if (target != 999 && prio < target) prio = target;
+        }
+        errno = saved;
+    }
+    return vd_real_setpriority((int)which, (int)who, prio);
+}
+
+static void vd_weread_tick(void)
+{
+    if (vd_proc_role() <= 0 || !telblock_enabled()) return;
+    int saved = errno;
+    long now = vd_mono_sec();
+    long prev = __atomic_load_n(&g_thr_last_sec, __ATOMIC_RELAXED);
+    if (prev == -100 || now - prev >= 5 || now < prev) {
+        if (__sync_bool_compare_and_swap(&g_thr_last_sec, prev, now)) {
+            int dfd = (int)syscall(__NR_openat, AT_FDCWD, "/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+            if (dfd >= 0) {
+                char dbuf[1024] __attribute__((aligned(8)));
+                for (;;) {
+                    int nread = (int)syscall(__NR_getdents64, dfd, dbuf, sizeof(dbuf));
+                    if (nread <= 0) break;
+                    int pos = 0;
+                    while (pos + 19 <= nread) {
+                        struct vd_dirent64 *d = (struct vd_dirent64 *)(dbuf + pos);
+                        if (d->d_reclen < 19 || pos + (int)d->d_reclen > nread) break;
+                        int tid = vd_parse_tid(d->d_name);
+                        if (tid > 0) {
+                            char comm[32];
+                            if (vd_read_tid_comm(tid, comm, sizeof(comm))) {
+                                int target = vd_match_demote_nice(comm);
+                                if (target != 999) vd_real_setpriority(PRIO_PROCESS, tid, target);
+                            }
+                        }
+                        pos += d->d_reclen;
+                    }
+                }
+                syscall(__NR_close, dfd);
+            }
+        }
+    }
+    errno = saved;
+}
+
+static int vd_tel_dns_block(const char *node)
+{
+    if (vd_proc_role() <= 0 || !telblock_enabled()) return 0;
+    vd_weread_tick();
+    return vd_is_blocked_tel_host(node);
+}
+
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    if (vd_tel_dns_block(node)) return EAI_NONAME;
+    static int (*real_fn)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+    if (!real_fn) real_fn = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_NEXT, "getaddrinfo");
+    if (real_fn) return real_fn(node, service, hints, res);
+    return EAI_NONAME;
+}
+
+int android_getaddrinfofornet(const char *hostname, const char *servname, const struct addrinfo *hints,
+                              unsigned netid, unsigned mark, struct addrinfo **res)
+{
+    if (vd_tel_dns_block(hostname)) return EAI_NONAME;
+    static int (*real_fn)(const char *, const char *, const struct addrinfo *, unsigned, unsigned, struct addrinfo **);
+    if (!real_fn) real_fn = (int (*)(const char *, const char *, const struct addrinfo *, unsigned, unsigned, struct addrinfo **))dlsym(RTLD_NEXT, "android_getaddrinfofornet");
+    if (real_fn) return real_fn(hostname, servname, hints, netid, mark, res);
+    return EAI_NONAME;
 }
 
 static int fastio_check_fd(int fd)
@@ -608,6 +895,7 @@ static int fastio_skip_fd(int fd)
 
 int fsync(int fd)
 {
+    vd_weread_tick();
     int m = fastio_mode();
     if (m == FASTIO_ALL) return fastio_check_fd(fd);
     if (m == FASTIO_SELECTIVE && fastio_skip_fd(fd)) return fastio_check_fd(fd);
@@ -619,6 +907,7 @@ int fsync(int fd)
 
 int fdatasync(int fd)
 {
+    vd_weread_tick();
     int m = fastio_mode();
     if (m == FASTIO_ALL) return fastio_check_fd(fd);
     if (m == FASTIO_SELECTIVE && fastio_skip_fd(fd)) return fastio_check_fd(fd);

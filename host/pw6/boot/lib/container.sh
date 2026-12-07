@@ -85,6 +85,7 @@ kfb_home_chown() {
 # （用户诊断 PW6 5.17.1，2026-11-19）。先写 .new 再 mv：镜像里的文件和回退用的旧镜像是硬链接，不能原地改。
 vdshim_prepare() {
     case "${KFB_FASTIO:-1}" in 0) rm -f $X/fastio ;; 2) echo 2 > $X/fastio ;; *) echo 1 > $X/fastio ;; esac   # 1 = selective (databases keep real fsync), 2 = all no-op, 0 = off
+    if [ "${KFB_TELBLOCK:-1}" = 0 ]; then touch $X/notelblock; else rm -f $X/notelblock; fi
     vs_dst=$R/system/lib/libvdshim.so
     [ -f "$VD/bin/libvdshim.so" ] && [ -f "$vs_dst" ] || return 0
     cmp -s "$VD/bin/libvdshim.so" "$vs_dst" && return 0

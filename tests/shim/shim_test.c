@@ -4,12 +4,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -43,8 +47,41 @@ static void *worker(void *a)
     return NULL;
 }
 
-int main(void)
+__attribute__((weak)) extern int android_getaddrinfofornet(const char *, const char *, const struct addrinfo *, unsigned, unsigned, struct addrinfo **);
+
+int main(int argc, char **argv)
 {
+    if (argc > 1 && (!strcmp(argv[1], "--weread-tel-child") || !strcmp(argv[1], "--reader-tel-child"))) {
+        struct addrinfo *res = NULL;
+        CHECK(getaddrinfo("bugly.qq.com", NULL, NULL, &res) == EAI_NONAME, "reader child: bugly.qq.com blocked (EAI_NONAME)");
+        CHECK(getaddrinfo("oss.weread.qq.com", NULL, NULL, &res) == EAI_NONAME, "reader child: oss.weread.qq.com blocked");
+        CHECK(getaddrinfo("rmonitor.qq.com", NULL, NULL, &res) == EAI_NONAME, "reader child: rmonitor.qq.com blocked");
+        CHECK(getaddrinfo("errlog.umeng.com", NULL, NULL, &res) == EAI_NONAME, "reader child: umeng blocked");
+        CHECK(android_getaddrinfofornet && android_getaddrinfofornet("bugly.qq.com", NULL, NULL, 100, 0, &res) == EAI_NONAME, "reader child: android_getaddrinfofornet bugly blocked");
+        CHECK(android_getaddrinfofornet && android_getaddrinfofornet("i.weread.qq.com", NULL, NULL, 100, 0, &res) == EAI_AGAIN, "reader child: android_getaddrinfofornet i.weread allowed -> mock");
+        if (!strcmp(argv[1], "--reader-tel-child")) return fails ? 1 : 0;
+        CHECK(getaddrinfo("SUB.BEACON.QQ.COM.", NULL, NULL, &res) == EAI_NONAME, "weread child: sub.beacon.qq.com blocked");
+        CHECK(getaddrinfo("i.weread.qq.com", NULL, NULL, &res) == EAI_AGAIN, "weread child: i.weread.qq.com allowed -> mock");
+        const char *tf = getenv("VDSHIM_TELBLOCK_FLAG");
+        if (tf && tf[0]) {
+            int tfd = open(tf, O_WRONLY | O_TRUNC);
+            if (tfd >= 0) { if (write(tfd, "0", 1) < 0) fails++; close(tfd); }
+            CHECK(getaddrinfo("bugly.qq.com", NULL, NULL, &res) == EAI_AGAIN, "weread child: flag=0 passes bugly.qq.com through");
+            tfd = open(tf, O_WRONLY | O_TRUNC);
+            if (tfd >= 0) { if (write(tfd, "1", 1) < 0) fails++; close(tfd); }
+        }
+        prctl(PR_SET_NAME, "autoflush", 0, 0, 0);
+        int tid = (int)syscall(SYS_gettid);
+        setpriority(PRIO_PROCESS, tid, 0);
+        CHECK(getpriority(PRIO_PROCESS, tid) == 19, "weread child: setpriority(autoflush, 0) clamped to 19 (%d)", getpriority(PRIO_PROCESS, tid));
+        prctl(PR_SET_NAME, "BuglyThread-1", 0, 0, 0);
+        fsync(-1); /* triggers vd_weread_tick() periodic scan */
+        CHECK(getpriority(PRIO_PROCESS, tid) == 19, "weread child: fsync tick demotes BuglyThread-1 to 19 (%d)", getpriority(PRIO_PROCESS, tid));
+        prctl(PR_SET_NAME, "RMonitor_Monito", 0, 0, 0);
+        setpriority(PRIO_PROCESS, tid, 0);
+        CHECK(getpriority(PRIO_PROCESS, tid) == 19, "weread child: setpriority(RMonitor_Monito, 0) clamped to 19 (%d)", getpriority(PRIO_PROCESS, tid));
+        return fails ? 1 : 0;
+    }
     char buf[256];
     printf("== ashmem\n");
     int fd = open("/dev/ashmem", O_RDWR);
@@ -213,6 +250,33 @@ int main(void)
         unlink(flag);
     } else {
         printf("  skip fastio tests (VDSHIM_FASTIO_FLAG unset)\n");
+    }
+
+    printf("== weread telemetry block & thread demotion\n");
+    {
+        struct addrinfo *res = NULL;
+        CHECK(getaddrinfo("bugly.qq.com", NULL, NULL, &res) == EAI_AGAIN, "non-weread process: bugly.qq.com untouched -> mock");
+        char self[PATH_MAX], tflag[128];
+        snprintf(tflag, sizeof(tflag), "/tmp/vdshim-tel.%d", (int)getpid());
+        int tfd = open(tflag, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (tfd >= 0) { if (write(tfd, "1", 1) < 0) fails++; close(tfd); }
+        setenv("VDSHIM_TELBLOCK_FLAG", tflag, 1);
+        const char *exe = realpath(argv[0], self) ? self : argv[0];
+        pid_t wp = fork();
+        if (wp == 0) {
+            execl(exe, "com.tencent.weread.eink", "--weread-tel-child", NULL);
+            _exit(127);
+        }
+        int wst = 0; waitpid(wp, &wst, 0);
+        CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0, "weread telemetry child checks passed (rc=%d)", WIFEXITED(wst) ? WEXITSTATUS(wst) : -1);
+        pid_t rp = fork();
+        if (rp == 0) {
+            execl(exe, "com.dragon.read", "--reader-tel-child", NULL);
+            _exit(127);
+        }
+        int rst = 0; waitpid(rp, &rst, 0);
+        CHECK(WIFEXITED(rst) && WEXITSTATUS(rst) == 0, "third-party reader child checks passed (rc=%d)", WIFEXITED(rst) ? WEXITSTATUS(rst) : -1);
+        unlink(tflag);
     }
 
     printf("%s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);

@@ -260,6 +260,7 @@ sleep_apply_body() { # saver | active
         fi
         type wifi_ps_restore >/dev/null 2>&1 && wifi_ps_restore
         type wifi_saver_off >/dev/null 2>&1 && wifi_saver_off
+        type tel_queue_prune >/dev/null 2>&1 && tel_queue_prune
         if [ "${sv:-0}" != 1 ] && [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && [ "$(sleep_state)" != active ]; then
             screensaver_show; sv=1
         fi

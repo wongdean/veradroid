@@ -72,6 +72,11 @@ int main(void)
     t("/memfd:ashmem-x (deleted)", 1);
     CHECK(vd_fsync_lowvalue("/data/data/com.x/cache/a", "/data") == 1 && vd_fsync_lowvalue("/tmp/t/data/data/a/cache/b", "/tmp/t/data") == 1, "custom root accepted");
     CHECK(vd_fsync_lowvalue("/tmp/t/data/system/packages.xml", "/tmp/t/data") == 0, "custom root: system state real");
+    CHECK(vd_is_blocked_tel_host("bugly.qq.com") == 1 && vd_is_blocked_tel_host("BUGLY.QQ.COM.") == 1 && vd_is_blocked_tel_host("otheve.beacon.qq.com") == 1 && vd_is_blocked_tel_host("tpns.tencent.com") == 1 && vd_is_blocked_tel_host("oss.weread.qq.com") == 1 && vd_is_blocked_tel_host("rmonitor.qq.com") == 1 && vd_is_blocked_tel_host("astat.bugly.qcloud.com") == 1 && vd_is_blocked_tel_host("alog.umeng.com") == 1 && vd_is_blocked_tel_host("applog.snssdk.com") == 1, "telemetry domains blocked (case/trailing-dot/subdomain)");
+    CHECK(vd_is_blocked_tel_host("i.weread.qq.com") == 0 && vd_is_blocked_tel_host("weread.qq.com") == 0 && vd_is_blocked_tel_host("cdn.weread.qq.com") == 0 && vd_is_blocked_tel_host("notbugly.qq.com") == 0 && vd_is_blocked_tel_host("snssdk.com") == 0 && vd_is_blocked_tel_host("") == 0, "reader/content/suffix-collision domains allowed");
+    CHECK(vd_proc_role_for_cmd("com.tencent.weread.eink") == 2 && vd_proc_role_for_cmd("com.dragon.read") == 1 && vd_proc_role_for_cmd("com.duokan.einkreader") == 1 && vd_proc_role_for_cmd("./shim_test") == 0 && vd_proc_role_for_cmd("/system/bin/netd") == 0 && vd_proc_role_for_cmd("system_server") == 0 && vd_proc_role_for_cmd("com.android.systemui") == 0 && vd_proc_role_for_cmd("com.veradroid.home") == 0, "process role classifies readers vs system/test binaries");
+    CHECK(vd_match_demote_nice("autoflush") == 19 && vd_match_demote_nice("BuglyThread-1") == 19 && vd_match_demote_nice("Bugly-ThreadMon") == 19 && vd_match_demote_nice("WRTimeReport #1") == 19 && vd_match_demote_nice("RMonitor_Monito") == 19 && vd_match_demote_nice("Profile Saver") == 15, "telemetry/saver threads demoted");
+    CHECK(vd_match_demote_nice("WRCommonPool #1") == 999 && vd_match_demote_nice("RenderThread") == 999, "worker/UI threads untouched");
     printf("%s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails != 0;
 }

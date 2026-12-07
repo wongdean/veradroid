@@ -14,10 +14,11 @@ for h in k49 legacy; do
     cmp -s host/pw6/boot/lib/memkeep.sh host/$h/boot/lib/memkeep.sh || fail "pw6/$h memkeep.sh differ"
     cmp -s host/pw6/boot/lib/slim.sh host/$h/boot/lib/slim.sh || fail "pw6/$h slim.sh differ"
     cmp -s host/pw6/boot/lib/webadmin.sh host/$h/boot/lib/webadmin.sh || fail "pw6/$h webadmin.sh differ"
+    cmp -s host/pw6/boot/lib/appprof.sh host/$h/boot/lib/appprof.sh || fail "pw6/$h appprof.sh differ"
 done
 for h in pw6 k49 legacy; do
     b=host/$h/boot
-    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/slim.sh $b/lib/webadmin.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/lib/afterboot.sh host/$h/boot/veradroid.sh $b/stop.sh; do
+    for f in $b/lib/memory.sh $b/lib/network.sh $b/lib/memkeep.sh $b/lib/slim.sh $b/lib/webadmin.sh $b/lib/freeze.sh $b/lib/sleep.sh $b/lib/settings.sh $b/lib/watchdog.sh $b/lib/afterboot.sh $b/lib/appprof.sh $b/lib/container.sh host/$h/boot/veradroid.sh $b/stop.sh; do
         sh -n "$f" || fail "syntax $f"
     done
     grep -q 'weread_cache_guard' "host/$h/boot/veradroid.sh" || fail "$h veradroid.sh missing weread_cache_guard"
@@ -25,15 +26,20 @@ for h in pw6 k49 legacy; do
     grep -q 'index(\$2, wr) == 1' "$b/stop.sh" || fail "$h stop.sh missing weread tmpfs unmount"
     grep -q 'usleep 800000' "$b/lib/sleep.sh" && fail "$h sleep.sh still has upstream 800ms second FULL flash (Decision 3a)"
     grep -q 'sleep\.wake_up' "$b/lib/sleep.sh" || fail "$h sleep.sh does not record sleep.wake_up"
-    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC NET_CHECK_S LOGD_IDLE_STOP WIFI_SAVER_OFF KINDLE_SLIM; do
+    for k in WIFI_NONET_OFF_MIN WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS KSM NET_OFFLINE_SYNC NET_CHECK_S LOGD_IDLE_STOP WIFI_SAVER_OFF KINDLE_SLIM KFB_TELBLOCK; do
         grep -q "^    $k=" "$b/lib/settings.sh" || fail "$h settings.sh missing default $k"
     done
     [ "$(grep -c "WIFI_PS WIFI_IDLE_OFF_MIN WIFI_IDLE_BPS WIFI_NONET_OFF_MIN KSM NET_OFFLINE_SYNC" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for WIFI/KSM/NET"
     [ "$(grep -c "APP_COMPILE NET_CHECK_S LOGD_IDLE_STOP WIFI_SAVER_OFF KINDLE_SLIM" "$b/lib/settings.sh")" = 2 ] || fail "$h settings.sh missing publish/apply wiring for NET_CHECK_S/LOGD/WIFI_SAVER_OFF/KINDLE_SLIM"
+    [ "$(grep -c "KFB_TELBLOCK" "$b/lib/settings.sh")" -ge 4 ] || fail "$h settings.sh missing full KFB_TELBLOCK wiring"
+    grep -q 'notelblock' "$b/lib/settings.sh" || fail "$h settings.sh missing notelblock toggle"
+    grep -q 'notelblock' "$b/lib/container.sh" || fail "$h container.sh missing vdshim notelblock wiring"
     grep -q '^    NET_CHECK_S=0 ' "$b/lib/settings.sh" || fail "$h settings.sh: NET_CHECK_S should default to 0"
     grep -q '^    LOGD_IDLE_STOP=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: LOGD_IDLE_STOP should default to 1"
     grep -q '^    WIFI_SAVER_OFF=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: WIFI_SAVER_OFF should default to 1"
     grep -q '^    KINDLE_SLIM=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: KINDLE_SLIM should default to 1"
+    grep -q '^    KFB_TELBLOCK=1 ' "$b/lib/settings.sh" || fail "$h settings.sh: KFB_TELBLOCK should default to 1"
+    grep -q 'tel_queue_prune' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tel_queue_prune hook"
     grep -q 'wifi\.idleoff' "$b/lib/cmd.sh" && grep -q 'wifi\.saveroff' "$b/lib/cmd.sh" || fail "$h cmd.sh missing manual wifi state cleanup"
     grep -q 'wifi\.nonet' "$b/stop.sh" && grep -q 'net\.offline' "$b/stop.sh" && grep -q 'memkeep\.t' "$b/stop.sh" && grep -q 'logd\.stopped' "$b/stop.sh" && grep -q 'wifi\.saveroff' "$b/stop.sh" || fail "$h stop.sh missing new cleanup files"
     grep -q 'wifi_saver_off' "$b/lib/sleep.sh" && grep -q 'wifi_saver_wake' "$b/lib/sleep.sh" || fail "$h sleep.sh missing wifi_saver hooks"
@@ -941,5 +947,80 @@ for pat in \
     echo "$out_sw" | grep -q "^$pat\$" || fail "WIFI_SAVER_OFF/KINDLE_SLIM assertion '$pat' failed: $out_sw"
 done
 echo "$out_sw" | grep -qE "NO_AUD|NO_PHD|NO_PM|BAD_MS|BAD_KS0" && fail "KINDLE_SLIM service gating mismatch: $out_sw"
+
+# ---- 11. KFB_TELBLOCK, tel_queue_prune, and live wifi_saver_off ----
+AD="$T/adapt"
+mkdir -p "$AD/w" "$AD/x/ctl" "$AD/x/home" "$AD/r/system/lib" "$AD/bin" "$AD/data/data/com.tencent.weread.eink/files/BusReport/backup/BusReport"
+out_ad=$(W="$AD/w" X="$AD/x" VD="$AD" SYS="$AD" R="$AD/r" ADT="$AD" PATH="$SW/bin:$PATH" WIFI_PROC_NET_TCP="$SW/tcp" sh -c '
+    LOG=$W/log; : > "$LOG"
+    . host/pw6/boot/lib/common.sh
+    W="$ADT/w"; X="$ADT/x"; VD="$ADT"; SYS="$ADT"; R="$ADT/r"
+    . host/pw6/boot/lib/memkeep.sh
+    . host/pw6/boot/lib/container.sh
+    . host/pw6/boot/lib/settings.sh
+    t() { echo "$*" >> "$LOG"; }
+    lowmem() { return 1; }
+    lowmem_ram() { return 1; }
+    wifi_state() { cat "$W/wstate" 2>/dev/null || echo 1; }
+    wifi_set() { echo "SET $1" >> "$W/wset"; echo "$1" > "$W/wstate"; return 0; }
+    epd_send() { echo "EPD $*" >> "$W/epd.calls"; }
+
+    settings_defaults; settings_publish
+    echo "DEF=$(grep "^KFB_TELBLOCK=" $X/settings)"
+    echo "NOTEL_DEF=$([ -f $X/notelblock ] && echo 1 || echo 0)"
+    printf "KFB_TELBLOCK=0\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APP0=$(grep "^KFB_TELBLOCK=" $X/settings)"
+    echo "NOTEL0=$([ -f $X/notelblock ] && echo 1 || echo 0)"
+    printf "KFB_TELBLOCK=bogus\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPB=$(grep "^KFB_TELBLOCK=" $X/settings)"
+    printf "KFB_TELBLOCK=default\n" > "$X/ctl/settings.new"
+    settings_apply >/dev/null 2>&1
+    echo "APPD=$(grep "^KFB_TELBLOCK=" $X/settings)"
+    echo "NOTELD=$([ -f $X/notelblock ] && echo 1 || echo 0)"
+
+    KFB_TELBLOCK=0; vdshim_prepare; echo "PREP0=$([ -f $X/notelblock ] && echo 1 || echo 0)"
+    KFB_TELBLOCK=1; vdshim_prepare; echo "PREP1=$([ -f $X/notelblock ] && echo 1 || echo 0)"
+
+    # tel_queue_prune clears stale wr-BusReport-*.log ONLY while frozen AND telblock enabled
+    BQ="$SYS/data/data/com.tencent.weread.eink/files/BusReport/backup/BusReport"
+    touch "$BQ/wr-BusReport-1.log" "$BQ/keep.txt"
+    tel_queue_prune
+    echo "TQ_UNFROZEN=$([ -f "$BQ/wr-BusReport-1.log" ] && echo 1 || echo 0)"
+    touch "$W/saver_frozen" "$X/notelblock"
+    tel_queue_prune
+    echo "TQ_OFF=$([ -f "$BQ/wr-BusReport-1.log" ] && echo 1 || echo 0)"
+    rm -f "$X/notelblock"
+    tel_queue_prune
+    echo "TQ_PRUNED=$([ -f "$BQ/wr-BusReport-1.log" ] && echo 1 || echo 0),$([ -f "$BQ/keep.txt" ] && echo 1 || echo 0)"
+
+    # wifi_saver_off honors live $X/settings override even if startup env still holds 1
+    echo 1 > "$W/wstate"; : > "$W/wset"; echo saver > "$W/sleep.cur"
+    WIFI_SAVER_OFF=1
+    printf "WIFI_SAVER_OFF=0\n" > "$X/settings"
+    wifi_saver_off
+    echo "LIVE_WS0=$(wc -l < $W/wset | tr -d " "),$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    printf "WIFI_SAVER_OFF=1\n" > "$X/settings"
+    wifi_saver_off
+    echo "LIVE_WS1=$(cat $W/wstate),$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+' 2>&1) || fail "telblock/tel_queue_prune/live-ws test crashed: $out_ad"
+for pat in \
+    "DEF=KFB_TELBLOCK=1" \
+    "NOTEL_DEF=0" \
+    "APP0=KFB_TELBLOCK=0" \
+    "NOTEL0=1" \
+    "APPB=KFB_TELBLOCK=0" \
+    "APPD=KFB_TELBLOCK=1" \
+    "NOTELD=0" \
+    "PREP0=1" \
+    "PREP1=0" \
+    "TQ_UNFROZEN=1" \
+    "TQ_OFF=1" \
+    "TQ_PRUNED=0,1" \
+    "LIVE_WS0=0,0" \
+    "LIVE_WS1=0,1"; do
+    echo "$out_ad" | grep -q "^$pat\$" || fail "telblock assertion '$pat' failed: $out_ad"
+done
 
 echo "PASS kt7-power-slim"

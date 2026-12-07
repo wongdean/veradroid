@@ -745,7 +745,15 @@ wifi_idle_wake() {
     return 0
 }
 wifi_saver_off() {
-    [ "${WIFI_SAVER_OFF:-1}" = 1 ] || return 0
+    _ws_off=${WIFI_SAVER_OFF:-1}
+    if [ -r "${X:-/dev/null}/settings" ]; then
+        _ws_disk=$(sed -n 's/^WIFI_SAVER_OFF=\([01]\)$/\1/p' "$X/settings" 2>/dev/null | tail -1)
+        [ -n "$_ws_disk" ] && _ws_off=$_ws_disk
+    elif [ -r "${SYS:-/dev/null}/settings.conf" ]; then
+        _ws_disk=$(sed -n 's/^WIFI_SAVER_OFF=\([01]\)$/\1/p' "$SYS/settings.conf" 2>/dev/null | tail -1)
+        [ -n "$_ws_disk" ] && _ws_off=$_ws_disk
+    fi
+    [ "$_ws_off" = 1 ] || return 0
     [ -f $W/wifi.saveroff ] || [ -f $W/wifi.idleoff ] && return 0
     type wifi_set >/dev/null 2>&1 || return 0
     _wifi_busy_guard && return 0
@@ -761,5 +769,14 @@ wifi_saver_wake() {
     [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
     rm -f $W/wifi.saveroff
     type wifi_set >/dev/null 2>&1 && wifi_set 1 && t "wifi: restored on wake (after saver off)"
+    return 0
+}
+# 阻止 KFB_TELBLOCK=1 屏蔽 oss.weread.qq.com 后，BusReport 离线备份文件堆积导致每次唤醒循环扫描重试
+tel_queue_prune() {
+    [ ! -f "${X:-/dev/null}/notelblock" ] || return 0
+    [ -f "${W:-/dev/null}/saver_frozen" ] || [ -f "${W:-/dev/null}/frozen" ] || return 0
+    _tq_dir="${SYS:-/dev/null}/data/data/com.tencent.weread.eink/files/BusReport/backup/BusReport"
+    [ -d "$_tq_dir" ] && [ ! -L "$_tq_dir" ] || return 0
+    rm -f "$_tq_dir"/wr-BusReport-*.log 2>/dev/null || true
     return 0
 }
