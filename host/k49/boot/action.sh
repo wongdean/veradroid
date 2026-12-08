@@ -49,15 +49,28 @@ escape_text() {
 }
 # 交给桌面（VeraHome 的 HostService）处理的手势：它收到就写 $X/home/act.ack 并把文件删掉。3 秒后文件还在且无 ack = Android 没接，换成“没有响应”，留 3 秒
 watch_ctl() {   # watch_ctl <ctl 里的文件名>
-    [ "${GESTURE_HINT:-all}" = off ] && return 0
-    ( sleep 3
+    ( sleep 2
       [ -e "$X/ctl/$1" ] || exit 0
       if [ -f "$X/home/act.ack" ] && [ ! -L "$X/home/act.ack" ] && [ ! "$X/ctl/$1" -nt "$X/home/act.ack" ]; then
           _ack=$(head -n 1 "$X/home/act.ack" 2>/dev/null)
           [ "$_ack" = "$1" ] && exit 0
       fi
+      # 休眠/LMK 杀掉 VeraHome HostService 时自动拉起并重投递一次，避免锁屏醒来后下拉面板无响应
+      case "$1" in
+          act.panel|act.home|act.switch|act.appopt|act.back)
+              if [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/frozen" ]; then
+                  echo "[$(date +%T)] watch_ctl: $1 unacked after 2s, kicking HostService" >> $AL
+                  send "hostsvc_kick $1"
+                  sleep 2
+                  [ -e "$X/ctl/$1" ] || exit 0
+                  if [ -f "$X/home/act.ack" ] && [ ! -L "$X/home/act.ack" ] && [ ! "$X/ctl/$1" -nt "$X/home/act.ack" ]; then
+                      _ack=$(head -n 1 "$X/home/act.ack" 2>/dev/null)
+                      [ "$_ack" = "$1" ] && exit 0
+                  fi
+              fi ;;
+      esac
       echo "[$(date +%T)] no response: $1" >> $AL
-      badge 3000 "$POS" stuck "NO RESPONSE|没有响应|$(escape_text)" ) </dev/null >/dev/null 2>&1 &
+      [ "${GESTURE_HINT:-all}" = off ] || badge 3000 "$POS" stuck "NO RESPONSE|没有响应|$(escape_text)" ) </dev/null >/dev/null 2>&1 &
 }
 # 回到 Kindle 必须总能做到。命令监听一次只做一条：Android 换页卡死时它可能还卡在上一条命令里，exit 排在后面一直轮不到
 # （2026-11-21 用户：番茄卡住后“回到 Kindle”没反应，只能强制重启；同一天 PW5 512 MB 的诊断里番茄编译把交换区占满）。

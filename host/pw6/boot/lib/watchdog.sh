@@ -370,6 +370,15 @@ bat_poke_tick() {
     bp_now=$(cut -d. -f1 ${BAT_UPTIME:-/proc/uptime})
     [ $((bp_now - ${BAT_POKE_T:-0})) -ge ${BAT_POKE_S:-180} ] || return 0
     BAT_POKE_T=$bp_now
+    _bp_mod=; [ -n "${SYS:-}" ] && [ -r "$SYS/model" ] && read -r _bp_mod < "$SYS/model" 2>/dev/null || true
+    case "$_bp_mod" in
+        ks3|ksc) ;;
+        *)
+            bp_l=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
+            bp_cg=$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null)
+            type status_batt_write >/dev/null 2>&1 && status_batt_write "$bp_l" "$bp_cg"
+            ;;
+    esac
     bp_st=
     for bp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
         [ "$(cat $bp_d/type 2>/dev/null)" = Battery ] && [ -r $bp_d/status ] && { bp_st=1; break; }

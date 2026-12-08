@@ -138,6 +138,7 @@ keepawake_heal() {
     lipc-set-prop -i com.lab126.powerd preventScreenSaver "$kh_v" >/dev/null 2>&1 && rm -f $kh_f && t "restored preventScreenSaver=$kh_v left by an installer that was killed"
 }
 keepawake_heal 2>/dev/null
+wifi_wifid_heal 2>/dev/null || true   # 旧版本留下的 wifid enable=0：原系统打不开 Wi-Fi（#72）
 # 电源键进不了屏保的另一种情况：preventScreenSaver 是 1，又不是安装器留下的（没有 keepawake.orig）——诊断包的 SSH 防休眠、
 # 别的扩展或手动设的。不替用户改，只在日志里留一句，诊断时一眼能看到（Oasis 2 用户：“VeraDroid 里按电源键没反应”）
 [ "$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null)" = 1 ] && t "note: powerd preventScreenSaver=1 at start: the power button will not put the Kindle to sleep until it is 0$([ -f /var/tmp/veradroid-ssh/keep-awake ] && echo ' (set by the SSH diagnostic package)')"

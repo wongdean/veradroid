@@ -730,6 +730,20 @@ compile_one() { # pkg mode force
     esac
     [ "$r" != fail ] && [ "$r" != crash ]
 }
+# system_server 刚起来（开机、或者被看门狗 / 崩溃软重启后）的头两分钟不开编：这时 ActivityManager 收尾要调
+# installd（markBootComplete），而 cmd package compile 会让 PackageManager 拿着 installd 的锁一直到 dex2oat 结束（微信读书
+# speed-profile 一次 110 秒）。收尾等不到锁，Watchdog 一分钟后把 system_server 杀掉重启，编译队列马上又开编，又卡住：
+# 一次软重启可能变成连环重启（2026-12-08 pw5-5192 完整版：重启 zygote 后 05:11 system_server_watchdog，
+# “Blocked in handler on ActivityManager”，锁在 performDexOpt 手里）。返回 0 = 还在“刚起来”的窗口里，先别编。
+compile_ss_settling() {
+    css_p=$(pidof system_server 2>/dev/null); css_p=${css_p%% *}
+    [ -n "$css_p" ] || return 0
+    css_st=$(awk '{print $22}' /proc/$css_p/stat 2>/dev/null)
+    case "$css_st" in ''|*[!0-9]*) return 1 ;; esac
+    css_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    case "$css_up" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((css_up - css_st / 100)) -lt "${COMPILE_SS_SETTLE_S:-120}" ]
+}
 # 工作进程的等待：分成 5 秒一段睡，容器没了（stop.sh 杀了 init）或 stop.sh 要求停（$W/compile.quit）就返回 1、工作进程退出。
 # 以前是一整个 sleep 300（老机型 COMPILE_CHARGING_ONLY=1，没充电时每次等 5 分钟）：stop.sh 杀掉工作进程后这个 sleep 还活着，
 # 继承着写 $LOG 的输出，占着系统盘，回到 Kindle 后系统盘卸不掉（rl-pw4 模拟器）。
@@ -755,6 +769,11 @@ compile_worker() {
         last=$(cat $W/compile.last 2>/dev/null)
         # 有安装 / 卸载在等 PackageManager 的锁：先让它做完
         if compile_held; then compile_status state=waiting reason=install "index=$idx" "total=$(cat $W/compile.total 2>/dev/null)" "last=$last"; compile_nap 5 || break; continue; fi
+        if compile_ss_settling; then
+            [ -f $W/compile.settle ] || { touch $W/compile.settle; t "compile: system_server just started, waiting ${COMPILE_SS_SETTLE_S:-120} s before compiling"; }
+            compile_status state=waiting reason=系统刚启动，稍后继续 "index=$idx" "total=$(cat $W/compile.total 2>/dev/null)" "last=$last"; compile_nap 10 || break; continue
+        fi
+        rm -f $W/compile.settle
         # 冻结（回到 Kindle / 屏保 / 空闲冻结）时 Android 里的命令会一直卡住：等解冻
         if [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ]; then compile_status state=waiting reason=frozen "index=$idx" "total=$(cat $W/compile.total)" "last=$last"; compile_nap 30 || break; continue; fi
         if ! compile_battery_ok; then compile_status state=paused reason=battery "index=$idx" "total=$(cat $W/compile.total)" "last=$last" "msg=电量低，应用优化暂停：充电或电量回到 $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-40} || echo 20) % 以上会继续（没优化完的应用会慢一些）"; t "compile: paused (battery $(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)%, not charging, need $( [ "$COMPILE_CHARGING_ONLY" = 1 ] && echo ${COMPILE_BATT_MIN:-40} || echo 20)%)"; compile_nap 300 || break; continue; fi

@@ -422,7 +422,7 @@ for h in pw6 k49 legacy; do
     grep -q 'cpu_gov_run_apply' "$b/lib/memory.sh" && grep -q 'cpu_gov_run_restore' "$b/lib/memory.sh" || fail "$h memory.sh missing cpu_gov_run hooks"
     grep -q 'cpu_gov_run_restore' "$b/stop.sh" && grep -q 'cpuctl_cleanup' "$b/stop.sh" || fail "$h stop.sh missing --stale cpu/cpuctl cleanup"
     grep -q 'bg_cpu_tick' "$b/lib/watchdog.sh" && grep -q 'wd_sleep_for' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing wd_sleep_for/bg_cpu_tick"
-    grep -q 'SLEEP_RESUB:-180' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_FAST_N:-20' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_SLOW_S:-5' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tiered poll backoff"
+    grep -q 'SLEEP_RESUB:-180' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_FAST_N:-20' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_SLOW_S:-2' "$b/lib/sleep.sh" && grep -q 'sp_fast=1' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tiered poll backoff or fast wake re-poll"
 done
 
 # 4a. BG_RESTRICT with real outer `sh -c "export ...; $*"` wrapper + stateful mock `cmd` binary
@@ -1164,6 +1164,322 @@ for h_ab in pw6 legacy; do
         want_ms=$([ "$h_ab" = legacy ] && echo 1 || echo 0)
         echo "$out_ab" | grep -q "^AB_CALLS=1 LOW=$want_low SYN=1 AB2=0 MARK=v-test MS=$want_ms\$" || fail "after_boot ($h_ab lm=$lm_flag) assertion failed: $out_ab"
     done
+done
+
+# Wi-Fi exit code 0 fix, memkeep status sync, status.sh cache/no-fork optimization, and fast deep-sleep wake re-poll
+for h_fx in pw6 k49 legacy; do
+    FX=$T/fx_${h_fx}
+    mkdir -p "$FX/bin" "$FX/w" "$FX/x/ctl" "$FX/vd" "$FX/sys/data/data/com.tencent.weread.eink"
+    echo "2.0.40" > "$FX/vd/version"
+    echo "${h_fx}-test" > "$FX/vd/image-class"
+    echo "notify" > "$FX/vd/autoupdate"
+    echo "version=2.0.41" > "$FX/vd/update.available"
+    printf 'KFB_INVERT=1\nWIFI_SAVER_OFF=1\n' > "$FX/x/settings"
+
+    cat > "$FX/bin/lipc-hash-prop" <<'EOF'
+#!/bin/sh
+echo "H $* :: $(cat)" >> "$FX_LOG"
+printf '\twan = (0)\n\twifi = (0)\n'
+exit 0
+EOF
+    cat > "$FX/bin/lipc-set-prop" <<'EOF'
+#!/bin/sh
+echo "S $*" >> "$FX_LOG"
+exit 0
+EOF
+    cat > "$FX/bin/lipc-get-prop" <<'EOF'
+#!/bin/sh
+[ "$1" = -s ] && shift
+echo "G $1 $2" >> "$FX_LOG"
+case "$2" in
+    battLevel) echo 85 ;;
+    isCharging) echo 0 ;;
+    flIntensity) echo 5 ;;
+    flMaxIntensity) echo 24 ;;
+    currentAmberLevel) echo 3 ;;
+    screenSaverTimeout) echo 600 ;;
+    flAuto) echo 0 ;;
+    alsLux) echo -1 ;;
+    wirelessEnable) echo 1 ;;
+    *) exit 1 ;;
+esac
+EOF
+    cat > "$FX/bin/ifconfig" <<'EOF'
+#!/bin/sh
+case "$1" in
+    wlan0) printf 'wlan0     Link encap:Ethernet\n          inet addr:192.168.31.44  Bcast:192.168.31.255  Mask:255.255.255.0\n' ;;
+    eth0) printf 'eth0: flags=4163<UP>\n        inet 10.0.2.15  netmask 255.255.255.0\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$FX/bin/"*
+
+    # 1) wifi_set 0 must return 0 even when disableInterfaces is used; memkeep must sync status_write
+    awk '/^wifi_dis\(\)/{f=1} /^wifi_restore_iface\(\)/{exit} f' "host/$h_fx/boot/lib/common.sh" > "$FX/wifi.sh"
+    out_wf=$(PATH="$FX/bin:$PATH" W="$FX/w" X="$FX/x" SYS="$FX/sys" VD="$FX/vd" FX="$FX" FX_LOG="$FX/lipc.log" HFX="$h_fx" sh -c '
+        : > "$FX_LOG"
+        t() { echo "LOG $*" >> "$W/t.log"; }
+        type vd_timeout >/dev/null 2>&1 || vd_timeout() { shift; "$@"; }
+        . "$FX/wifi.sh"
+        . "host/$HFX/boot/lib/memkeep.sh"
+        sw_cnt=0
+        status_write() { sw_cnt=$((sw_cnt + 1)); }
+        wifi_state() { echo 1; }
+        echo saver > "$W/sleep.cur"
+        wifi_set 0; rc0=$?
+        wifi_set 1; rc1=$?
+        wifi_saver_off; has_so=0; [ -f "$W/wifi.saveroff" ] && has_so=1
+        rm -f "$W/sleep.cur"
+        wifi_saver_wake; has_so_after=0; [ -f "$W/wifi.saveroff" ] && has_so_after=1
+        touch "$W/wifi.idleoff"
+        wifi_idle_wake; has_io_after=0; [ -f "$W/wifi.idleoff" ] && has_io_after=1
+        WIFI_IDLE_OFF_MIN=1; WIFI_NONET_OFF_MIN=1
+        echo none > "$W/net.sig"
+        echo 100 > "$W/wifi.nonet"
+        wifi_nonet_tick
+        echo 1000 100000 100 > "$W/wifi.idle"
+        mkdir -p "$W/sysnet/wlan0/statistics"
+        echo 50000 > "$W/sysnet/wlan0/statistics/rx_bytes"
+        echo 50000 > "$W/sysnet/wlan0/statistics/tx_bytes"
+        echo "2000 10" > "$W/up"
+        wifi_dev() { echo wlan0; }
+        WIFI_SYS_NET="$W/sysnet"; WIFI_UPTIME="$W/up"
+        wifi_idle_tick
+        echo "RC0=$rc0 RC1=$rc1 SO=$has_so SOA=$has_so_after IOA=$has_io_after SW=$sw_cnt"
+    ' 2>&1) || fail "$h_fx wifi_set/memkeep test crashed: $out_wf"
+    echo "$out_wf" | grep -q '^RC0=0 RC1=0 SO=1 SOA=0 IOA=0 SW=5$' || fail "$h_fx wifi_set/memkeep assertion failed: $out_wf"
+    grep -q 'wifi = (1)' "$FX/lipc.log" || fail "$h_fx wifi_set 0 did not write disableInterfaces wifi=(1)"
+
+    # 2) status_write caching (fl.max, status.noals), HAS_WARMTH=0 skip, _st_ip parsing, pure-shell reads
+    : > "$FX/lipc.log"
+    out_st=$(PATH="$FX/bin:$PATH" W="$FX/w" X="$FX/x" SYS="$FX/sys" VD="$FX/vd" FX_LOG="$FX/lipc.log" HAS_WARMTH=0 LOWMEM=off HFX="$h_fx" sh -c '
+        t() { :; }
+        lowmem() { return 1; }
+        kindle_ui_mode() { echo keep; }
+        wifi_state() { echo 0; }
+        wifi_ps_state() { echo on; }
+        . "host/$HFX/boot/lib/status.sh"
+        BAT_PS_DIR="$W/empty_ps"; mkdir -p "$BAT_PS_DIR"
+        status_write
+        ip_eth=$(_st_ip eth0)
+        status_write
+        cat "$X/ctl/status"
+        echo "ETH_IP=$ip_eth"
+    ' 2>&1) || fail "$h_fx status_write test crashed: $out_st"
+    for pat in \
+        "battery=85" \
+        "light=5" \
+        "lightmax=24" \
+        "warmth=0" \
+        "wifi=0" \
+        "invert=1" \
+        "lanip=192.168.31.44" \
+        "sysversion=2.0.40" \
+        "imageclass=${h_fx}-test" \
+        "autoupdate=notify" \
+        "update_available=2.0.41" \
+        "haswarmth=0" \
+        "haslightauto=0" \
+        "wifips=on" \
+        "ETH_IP=10.0.2.15"; do
+        echo "$out_st" | grep -q "^$pat\$" || fail "$h_fx status_write missing '$pat': $out_st"
+    done
+    grep -q 'currentAmberLevel' "$FX/lipc.log" && fail "$h_fx status_write queried currentAmberLevel with HAS_WARMTH=0"
+    [ "$(grep -c 'flMaxIntensity' "$FX/lipc.log")" -eq 1 ] || fail "$h_fx status_write did not cache fl.max"
+    [ "$(grep -c 'alsLux' "$FX/lipc.log")" -eq 1 ] || fail "$h_fx status_write did not cache status.noals"
+
+    # 3) sleep_poll_saver fast 300ms re-poll after suspend gap (sp_wdt - sp_udt >= 3)
+    out_sp=$(W="$FX/w" X="$FX/x" SYS="$FX/sys" VD="$FX/vd" FX="$FX" HFX="$h_fx" sh -c '
+        sleep_plog() { :; }
+        t() { :; }
+        . "host/$HFX/boot/lib/sleep.sh"
+        echo saver > "$W/sleep.cur"
+        touch "$W/sleep.pid"
+        me=$$
+        echo 0 > "$FX/sp.step"
+        sleep_raw_state() {
+            s=0; [ -r "$FX/sp.step" ] && read -r s < "$FX/sp.step"
+            s=$((s + 1))
+            echo "$s" > "$FX/sp.step"
+            case "$s" in
+                1|2) echo "__TIMEOUT__" ;;
+                *) echo "active" ;;
+            esac
+        }
+        date() {
+            s=0; [ -r "$FX/sp.step" ] && read -r s < "$FX/sp.step"
+            case "$s" in
+                1) echo 100 ;;
+                2) echo 110 ;;
+                *) echo 111 ;;
+            esac
+        }
+        echo "50.00 50.00" > "$FX/up"
+        printf "cpu  10 0 10 100 0 0 0\n" > "$FX/stat"
+        SLEEP_UPTIME="$FX/up"; SLEEP_STAT="$FX/stat"
+        SLEEP_POLL_FAST_N=0; SLEEP_POLL_MED_N=0; SLEEP_POLL_SLOW_S=9
+        sleep() { echo "S:$1" >> "$FX/slp.log"; }
+        usleep() { echo "U:$1" >> "$FX/slp.log"; }
+        sleep_apply() { echo "APPLY:$1" >> "$FX/slp.log"; echo "$1" > "$W/sleep.cur"; }
+        sleep_poll_saver
+        echo "STEPS=$(cat "$FX/sp.step")"
+        tr "\n" " " < "$FX/slp.log"
+        echo
+    ' 2>&1) || fail "$h_fx sleep_poll_saver fast re-poll crashed: $out_sp"
+    echo "$out_sp" | grep -q 'STEPS=3' || fail "$h_fx sleep_poll_saver did not wake on fast re-poll: $out_sp"
+    echo "$out_sp" | grep -q 'S:9 S:9 U:300000 APPLY:active' || fail "$h_fx sleep_poll_saver sequence wrong: $out_sp"
+
+    # 4) stop.sh cleans up fl.max and status.noals
+    grep -q 'W/fl.max' "host/$h_fx/boot/stop.sh" && grep -q 'W/status.noals' "host/$h_fx/boot/stop.sh" || fail "$h_fx stop.sh missing fl.max/status.noals cleanup"
+done
+
+# ---- Upstream v2.0.72 Group 1 & Group 2 merge checks ----
+for h_up in pw6 k49 legacy; do
+    b_up="host/$h_up/boot"
+    U="$T/up-$h_up"
+    mkdir -p "$U/bin" "$U/w/kfb/ctl" "$U/sys/data/app/vmdl123.tmp" "$U/sys/data/local/tmp" "$U/sys/data/system" "$U/sys/data/data" "$U/sys/data/user/0" "$U/vd/state" "$U/vd/tmp/sub"
+    echo kt7 > "$U/sys/model"
+    : > "$U/sys/data/local/tmp/foo.apk"
+    : > "$U/sys/data/local/tmp/aot-bar.tar.gz"
+    : > "$U/sys/data/local/tmp/keep.txt"
+    : > "$U/vd/state/ota-2.0.72.tar.gz"
+    : > "$U/vd/state/keep.state"
+    : > "$U/vd/tmp/sub/junk"
+
+    # A) Group 1 wiring across host scripts
+    grep -q 'hostsvc_kick' "$b_up/../boot/action.sh" 2>/dev/null || grep -q 'hostsvc_kick' "$b_up/action.sh" || fail "$h_up action.sh missing hostsvc_kick"
+    grep -q 'HostService' "$b_up/lib/cmd.sh" && grep -q 'hostsvc_kick)' "$b_up/lib/cmd.sh" || fail "$h_up cmd.sh missing hostsvc_kick handler"
+    grep -q 'touch "\$W/wifi\.useroff"' "$b_up/lib/cmd.sh" || fail "$h_up cmd.sh missing wifi.useroff on wifi 0"
+    grep -q 'wifi_wifid_heal' "$b_up/veradroid.sh" || fail "$h_up veradroid.sh missing wifi_wifid_heal"
+    grep -q 'wifi\.useroff' "$b_up/lib/memkeep.sh" || fail "$h_up memkeep.sh missing wifi.useroff clear in wifi_saver_off"
+    grep -q 'wifi\.wason' "$b_up/lib/sleep.sh" && grep -q 'HostService' "$b_up/lib/sleep.sh" || fail "$h_up sleep.sh missing wifi.wason / HostService wake keepalive"
+    grep -q 'wifi_wake_heal' "$b_up/lib/network.sh" && grep -q 'wifi\.wason' "$b_up/lib/network.sh" || fail "$h_up network.sh missing wifi_wake_heal / wifi.wason"
+    for f_cl in 'wifi\.useroff' 'wifi\.wason' 'compile\.settle' 'st\.online_fail'; do
+        grep -q "$f_cl" "$b_up/stop.sh" || fail "$h_up stop.sh missing cleanup for $f_cl"
+    done
+
+    # B) wifi_restore_iface preserves wifi.useroff as airplane mode and clears disableInterfaces + saveroff/idleoff
+    touch "$U/w/wifi.useroff" "$U/w/wifi.saveroff" "$U/w/wifi.idleoff"
+    cat > "$U/bin/lipc-set-prop" <<'EOF'
+#!/bin/sh
+echo "LIPC:$*" >> "$U_WRI"
+EOF
+    cat > "$U/bin/lipc-hash-prop" <<'EOF'
+#!/bin/sh
+read -r body
+echo "HASH:$*|$body" >> "$U_WRI"
+EOF
+    chmod +x "$U/bin/lipc-set-prop" "$U/bin/lipc-hash-prop"
+    : > "$U/wri.log"
+    sed -n '/^wifi_restore_iface() {/,/^}/p' "$b_up/lib/common.sh" > "$U/fn-wri.sh"
+    out_wri=$(PATH="$U/bin:$PATH" U="$U" U_WRI="$U/wri.log" sh -c '
+        W="$U/w"; t() { echo "T:$*" >> "$U/wri.log"; }; vd_timeout() { shift; "$@"; }
+        wifi_dis() { case "$1" in wifi) echo 1 ;; wan) echo 0 ;; esac; }
+        wifi_set() { echo "WSET:$*" >> "$U/wri.log"; return 0; }
+        . "$U/fn-wri.sh"
+        wifi_restore_iface
+    ' 2>&1) || fail "$h_up wifi_restore_iface crashed: $out_wri"
+    [ -f "$U/w/wifi.useroff" ] && [ ! -f "$U/w/wifi.saveroff" ] && [ ! -f "$U/w/wifi.idleoff" ] || fail "$h_up wifi_restore_iface wrong flag cleanup"
+    grep -q 'HASH:com.lab126.cmd disableInterfaces|{ wan = (0), wifi = (0) }' "$U/wri.log" || fail "$h_up wifi_restore_iface did not clear disableInterfaces: $(cat "$U/wri.log")"
+    grep -q 'LIPC:-i com.lab126.cmd wirelessEnable 0' "$U/wri.log" || fail "$h_up wifi_restore_iface did not set wirelessEnable 0 on useroff: $(cat "$U/wri.log")"
+
+    # C) Battery /dev/kfb/ctl/batt sync (status_batt_write + bat_poke_tick)
+    sed -n '/^status_batt_write() {/,/^}/p' "$b_up/lib/status.sh" > "$U/fn-bat.sh"
+    out_bat=$(U="$U" sh -c '
+        X="$U/w/kfb"; W="$U/w"; SYS="$U/sys"
+        t() { :; }
+        . "$U/fn-bat.sh"
+        status_batt_write 73 1
+        cat "$X/ctl/batt"
+    ' 2>&1) || fail "$h_up status_batt_write crashed: $out_bat"
+    printf '%s\n' "$out_bat" | grep -q '^battery=73$' && printf '%s\n' "$out_bat" | grep -q '^charging=1$' || fail "$h_up status_batt_write output wrong: $out_bat"
+    grep -q 'status_batt_write' "$b_up/lib/status.sh" && grep -q 'status_batt_write' "$b_up/lib/watchdog.sh" || fail "$h_up missing status_batt_write wiring"
+
+    # D) KFB_QPASS=0 & KFB_IMG smooth preset wiring (pw6 / k49)
+    case "$h_up" in
+        pw6|k49)
+            grep -q '^    KFB_QPASS=0 ' "$b_up/lib/settings.sh" || fail "$h_up settings.sh missing KFB_QPASS=0 default"
+            grep -q 'KFB_QPASS' "$b_up/lib/container.sh" || fail "$h_up container.sh missing --qpass KFB_QPASS"
+            grep -q 'KFB_IMG' "$b_up/lib/settings.sh" && grep -q 'QPASS' "$b_up/lib/settings.sh" || fail "$h_up settings.sh missing KFB_IMG/QPASS wiring"
+            ;;
+    esac
+
+    # E) splash.on freeze guard in sleep.sh
+    touch "$U/w/splash.on"
+    echo active > "$U/w/sleep.cur"
+    out_spl=$(U="$U" sh -c '
+        W="$U/w"; X="$U/w/kfb"; VD="$U/vd"; SYS="$U/sys"; SLEEP_WIFI_OFF=0; IDLE_FREEZE=0
+        . "'"$b_up"'/lib/sleep.sh"
+        t() { :; }; usleep() { :; }; saver_trans_on() { return 1; }; screensaver_show() { :; }
+        pkg_busy() { return 1; }; freezer_state() { echo FROZEN; }
+        android_thaw() { echo "THAW" >> "$U/spl.log"; }
+        sleep_state() { echo saver; }; sleep_plog() { :; }; sleep_wifi_off() { :; }
+        wifi_state() { echo 0; }; tel_queue_prune() { :; }; lock_request() { :; }
+        sleep_apply_body saver
+    ' 2>&1) || fail "$h_up sleep_apply_body splash.on guard crashed: $out_spl"
+    [ -f "$U/w/saver_nofreeze" ] && [ ! -f "$U/w/saver_frozen" ] || fail "$h_up splash.on froze android despite splash.on"
+    grep -q '^THAW$' "$U/spl.log" || fail "$h_up splash.on did not thaw FROZEN android"
+
+    # F) ota_temp_cleanup & afterboot wiring
+    sed -n '/^ota_temp_cleanup() {/,/^}/p' "$b_up/lib/afterboot.sh" > "$U/fn-ota.sh"
+    U="$U" sh -c '
+        SYS="$U/sys"; VD="$U/vd"
+        . "$U/fn-ota.sh"
+        ota_temp_cleanup
+    ' || fail "$h_up ota_temp_cleanup failed"
+    [ ! -e "$U/sys/data/app/vmdl123.tmp" ] && [ ! -e "$U/sys/data/local/tmp/foo.apk" ] && [ ! -e "$U/sys/data/local/tmp/aot-bar.tar.gz" ] && [ -f "$U/sys/data/local/tmp/keep.txt" ] || fail "$h_up ota_temp_cleanup wrong SYS cleanup"
+    [ ! -e "$U/vd/state/ota-2.0.72.tar.gz" ] && [ -f "$U/vd/state/keep.state" ] && [ ! -e "$U/vd/tmp/sub/junk" ] || fail "$h_up ota_temp_cleanup wrong VD cleanup"
+    grep -q 'ota_temp_cleanup' "$b_up/lib/afterboot.sh" || fail "$h_up afterboot.sh missing ota_temp_cleanup call"
+
+    # G) app_files_dir_fix & cmd.sh wiring
+    printf 'com.demo.app 10042 0 /data/data/com.demo.app default 3003\n' > "$U/sys/data/system/packages.list"
+    cat > "$U/bin/chown" <<'EOF'
+#!/bin/sh
+echo "chown $*" >> "$U_CHOWN"
+EOF
+    cat > "$U/bin/chmod" <<'EOF'
+#!/bin/sh
+echo "chmod $*" >> "$U_CHMOD"
+EOF
+    chmod +x "$U/bin/chown" "$U/bin/chmod"
+    : > "$U/chown.log"; : > "$U/chmod.log"
+    sed -n '/^app_files_dir_fix() {/,/^}/p' "$b_up/lib/cmd.sh" > "$U/fn-afd.sh"
+    PATH="$U/bin:$PATH" SYS="$U/sys" U="$U" U_CHOWN="$U/chown.log" U_CHMOD="$U/chmod.log" sh -c '
+        . "$U/fn-afd.sh"
+        app_files_dir_fix com.demo.app
+    ' || fail "$h_up app_files_dir_fix failed"
+    [ -d "$U/sys/data/data/com.demo.app/files" ] && [ -d "$U/sys/data/user/0/com.demo.app/files" ] || fail "$h_up app_files_dir_fix did not create files dirs"
+    grep -q 'chown 10042:10042' "$U/chown.log" && grep -q 'chmod 700' "$U/chmod.log" || fail "$h_up app_files_dir_fix missing chown/chmod"
+    [ "$(grep -c 'app_files_dir_fix' "$b_up/lib/cmd.sh")" -ge 3 ] || fail "$h_up cmd.sh missing appdirs/install app_files_dir_fix calls"
+
+    # H) compile_ss_settling (120s boot settle wait)
+    cat > "$U/bin/pidof" <<'EOF'
+#!/bin/sh
+echo 4321
+EOF
+    cat > "$U/bin/awk" <<'EOF'
+#!/bin/sh
+echo 10000
+EOF
+    cat > "$U/bin/cut" <<'EOF'
+#!/bin/sh
+echo "$FAKE_UPTIME"
+EOF
+    chmod +x "$U/bin/pidof" "$U/bin/awk" "$U/bin/cut"
+    sed -n '/^compile_ss_settling() {/,/^}/p' "$b_up/lib/compile.sh" > "$U/fn-css.sh"
+    PATH="$U/bin:$PATH" U="$U" FAKE_UPTIME=150 sh -c '
+        . "$U/fn-css.sh"
+        compile_ss_settling
+    ' || fail "$h_up compile_ss_settling should return 0 at 50s (<120s)"
+    ! PATH="$U/bin:$PATH" U="$U" FAKE_UPTIME=250 sh -c '
+        . "$U/fn-css.sh"
+        compile_ss_settling
+    ' || fail "$h_up compile_ss_settling should return 1 at 150s (>=120s)"
+    grep -q 'compile_ss_settling' "$b_up/lib/compile.sh" && grep -q 'rm -f \$W/compile\.settle' "$b_up/lib/compile.sh" || fail "$h_up compile.sh missing compile_ss_settling / compile.settle clear"
+
+    # I) st.online_fail guard & set on online grow failure
+    grep -q '\[ -f \$W/st\.online_fail \] && return 0' "$b_up/lib/storage.sh" || fail "$h_up storage.sh missing st.online_fail check"
+    grep -q 'touch "\$W/st\.online_fail"' "$b_up/lib/storage.sh" || fail "$h_up storage.sh missing st.online_fail latch"
 done
 
 echo "PASS kt7-power-slim"

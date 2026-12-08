@@ -229,7 +229,12 @@ sleep_apply_body() { # saver | active
             dl_age=$(( $(date +%s) - $(stat -c %Y $W/dl.active 2>/dev/null || echo 0) ))
             [ "$dl_age" -lt 35 ] && dl_busy=1
         fi
-        if pkg_busy || [ -f $W/fwd.id ] || [ "$dl_busy" = 1 ]; then
+        # 开机画面还在（Android 还没开完机）：不冻。Mini 诊断 #782（oa1）：启动后 5 秒进屏保被冻在半路，boot watch 当成卡 45%
+        if [ -f $W/splash.on ]; then
+            [ "$(freezer_state)" != THAWED ] && android_thaw 2>/dev/null
+            rm -f $W/saver_frozen; touch $W/saver_nofreeze
+            t "screensaver: android still booting (splash on), android left running"
+        elif pkg_busy || [ -f $W/fwd.id ] || [ "$dl_busy" = 1 ]; then
             [ "$(freezer_state)" != THAWED ] && android_thaw 2>/dev/null
             rm -f $W/saver_frozen; touch $W/saver_nofreeze
             t "screensaver: install/compile/transfer/download active, android left running"
@@ -259,6 +264,7 @@ sleep_apply_body() { # saver | active
             fi
         fi
         type wifi_ps_restore >/dev/null 2>&1 && wifi_ps_restore
+        if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 1 ]; then touch $W/wifi.wason; else rm -f $W/wifi.wason; fi
         type wifi_saver_off >/dev/null 2>&1 && wifi_saver_off
         type tel_queue_prune >/dev/null 2>&1 && tel_queue_prune
         if [ "${sv:-0}" != 1 ] && [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && [ "$(sleep_state)" != active ]; then
@@ -304,6 +310,8 @@ sleep_apply_body() { # saver | active
         sleep_plog "wake active (thawed, display restored)"
         # 休眠期间充电/耗电后 Android（healthd）刚解冻，不等 watchdog（最长 120s 轮询）：立即触发电池 uevent 并更新 ctl/status
         ( sleep 1; [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && { type status_write >/dev/null 2>&1 && status_write || { type status_bat_poke >/dev/null 2>&1 && status_bat_poke; }; } ) </dev/null >/dev/null 2>&1 3>&- &
+        # 唤醒后确保 VeraHome HostService 存活，避免长休眠后顶部下拉面板无响应
+        ( sleep 2; [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && vd_timeout 8 adb_sh 'am startservice com.veradroid.home/.HostService' >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 3>&- &
         # 休眠期间 Wi-Fi 断过、重连（可能换了地址 / DNS）：等 Kindle 连上后从 Android 里查一次，不通就修（network.sh）
         if [ -f $W/wifi.saveroff ]; then
             ( type wifi_saver_wake >/dev/null 2>&1 && wifi_saver_wake; type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&- ) </dev/null >/dev/null 2>&1 3>&- &
@@ -366,8 +374,8 @@ sleep_reconcile() {
 # 屏保中（Android 冻着、显示桥被 ctl/sleep 挡着）：不再订阅事件，隔一小段时间问一次 powerd 的 state，醒来了就立刻处理。
 # 为什么不用事件：lipc-wait-event 单次等待收到一个事件就退出，重新订阅要一两秒（PW4 上 fork + 连 lipc），powerd 唤醒时 wakeupFromSuspend
 # 和 outOfScreenSaver 几乎连着发，后一个正好落在两次订阅之间被漏掉（PW4 5.16.2.1 的诊断：一半以上的唤醒是靠核对补上的，晚几秒到几十秒）。
-# 轮询不依赖事件：前 SLEEP_POLL_FAST_N（20）次每秒一次，到 SLEEP_POLL_MED_N（60）每 SLEEP_POLL_SAVER_S（2）秒一次，之后 SLEEP_POLL_SLOW_S（5）秒一次；深度休眠时内核停着，计时也停，不耗电，
-# 醒来后第一次轮询就会发现。返回 0 = 已离开屏保（回主循环），1 = 监视该退出了。
+# 轮询不依赖事件：前 SLEEP_POLL_FAST_N（20）次每秒一次，之后 SLEEP_POLL_SLOW_S（默认 2）秒一次；深度休眠时内核停着，计时也停，不耗电，
+# 醒来后第一次轮询或跨深度休眠超时后的 300ms 快速复核就会发现。返回 0 = 已离开屏保（回主循环），1 = 监视该退出了。
 # 同时兜底 powerd 彻底无响应（lipc-get-prop 连续 3 次 8s 超时，共 >=24s，且 CPU 保持清醒）：
 # 正常休眠态（readyToSuspend / suspending / suspended / sleeping）一律视为正常屏保，绝不误唤醒。
 # 开机以来的秒数 -> $sw_n（读 /proc/uptime，不 fork）
@@ -394,17 +402,20 @@ sleep_cpu_tick() {
     fi
 }
 sleep_poll_saver() {
-    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0
+    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_fast=0
     sp_to_t=; sp_to_u=; sp_to_c=
     while kill -0 "$me" 2>/dev/null && [ -f $W/sleep.pid ]; do
         sp_c=; read -r sp_c < $W/sleep.cur 2>/dev/null
         [ "$sp_c" = saver ] || [ -f $W/saver_frozen ] || return 0
-        if [ $sp_i -lt ${SLEEP_POLL_FAST_N:-20} ]; then
+        if [ "$sp_fast" = 1 ]; then
+            sp_fast=0
+            usleep 300000 2>/dev/null || sleep 1
+        elif [ $sp_i -lt ${SLEEP_POLL_FAST_N:-20} ]; then
             sleep 1; sp_i=$((sp_i + 1))
         elif [ $sp_i -lt ${SLEEP_POLL_MED_N:-60} ]; then
             sleep ${SLEEP_POLL_SAVER_S:-2}; sp_i=$((sp_i + 1))
         else
-            sleep ${SLEEP_POLL_SLOW_S:-5}
+            sleep ${SLEEP_POLL_SLOW_S:-2}
         fi
         [ -f $W/sleep.pid ] || return 1
         sp_raw=$(sleep_raw_state)
@@ -425,7 +436,7 @@ sleep_poll_saver() {
                 sp_wdt=$((_sc_t - sp_to_t)); sp_udt=$((_sc_u - sp_to_u))
                 sp_to_t=$_sc_t; sp_to_u=$_sc_u
                 if [ "$((sp_wdt - sp_udt))" -ge 3 ] 2>/dev/null; then
-                    sp_to_n=1; sp_to_c=$_sc_c
+                    sp_to_n=1; sp_to_c=$_sc_c; sp_fast=1
                     continue
                 fi
                 if [ "$sp_to_n" -ge 2 ] && [ "$sp_to_n" -lt 4 ] && [ "$sp_wdt" -ge 3 ] && [ -n "$_sc_c" ] && [ -n "$sp_to_c" ] && [ "$((_sc_c - sp_to_c))" -lt 10 ]; then
@@ -446,6 +457,7 @@ sleep_poll_saver() {
                 if [ "$sp_to_n" -eq 2 ] || [ $((sp_to_n % 10)) -eq 0 ]; then
                     t "sleep: lipc-get-prop timed out (${sp_to_n}x) while in saver (isScreenSaver=${sp_ss:-err}); staying in saver"
                     sleep_plog "lipc timeout (${sp_to_n}x) in saver (isScreenSaver=${sp_ss:-err})"
+                    [ "$sp_to_n" -eq 2 ] && sp_fast=1
                 fi
             fi ;;
         *)

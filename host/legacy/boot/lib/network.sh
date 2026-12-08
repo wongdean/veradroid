@@ -319,33 +319,51 @@ _net_ok() {
     echo "${_no_up%%.*} $_no_tag" > $W/net.last; rm -f $W/net.fail; return 0
 }
 # $1 = 为什么查（resume / thaw / change / periodic / manual）。在后台跑；同时只有一个。
+# 醒来 6 秒还没网时自动补连：Kindle 认为开着时推一把 wifid/cmd；进屏保前开着且用户未在 VeraDroid 手关、醒来却被 Kindle 留着关闭时开回去
+wifi_wake_heal() {
+    if [ "$(wifi_state 2>/dev/null)" = 1 ]; then
+        t "net check (resume): wifi still down after 6s, nudging wifid/cmd"
+        vd_timeout 5 lipc-set-prop com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+    elif [ -f "$W/wifi.wason" ] && [ ! -f "$W/wifi.useroff" ] && [ ! -f "$W/wifi.idleoff" ]; then
+        t "net check (resume): kindle left wifi off after wake although it was on before sleep, turning it back on"
+        type wifi_set >/dev/null 2>&1 && wifi_set 1 >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+        vd_timeout 5 lipc-set-prop com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
+        type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
+    fi
+    rm -f "$W/wifi.wason"
+    return 0
+}
 net_heal() {
     [ -f $W/booted ] || return 0
     nh_why=$1
     net_frozen && { t "net check ($nh_why): android frozen/saver, skipping"; return 0; }
     [ "$nh_why" = resume ] && rm -f $W/net.fail
     if ! net_host_up && type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
-        t "net check ($nh_why): wifi is off, skipping wait"
-        net_offline_sync none
-        return 0
+        if [ "$nh_why" = resume ] && [ -f "$W/wifi.wason" ] && [ ! -f "$W/wifi.useroff" ] && [ ! -f "$W/wifi.idleoff" ]; then
+            :
+        else
+            rm -f "$W/wifi.wason"
+            t "net check ($nh_why): wifi is off, skipping wait"
+            net_offline_sync none
+            return 0
+        fi
     fi
-    # 醒来以后 Kindle 要几秒到几十秒才重新连上 Wi-Fi：resume 最多等 24 秒（12 轮，第 6 秒 nudge 一次），其它最多 90 秒；
-    # 期间 Wi-Fi 被关掉则立即结束。Kindle 自己没网（Wi-Fi 关着、飞行模式）时停掉 slirp / eth0 省电。
+    # 醒来以后 Kindle 要几秒到几十秒才重新连上 Wi-Fi：resume 最多等 24 秒（12 轮，第 6 秒 nudge/补开一次），其它最多 90 秒；
+    # 期间 Wi-Fi 被关掉（且未待补开）则立即结束。Kindle 自己没网（Wi-Fi 关着、飞行模式）时停掉 slirp / eth0 省电。
     _nh_nudged=0; _nh_max=45; [ "$nh_why" = resume ] && _nh_max=12
     i=0; while ! net_host_up && ! net_frozen && [ $i -lt $_nh_max ]; do
-        if [ $i -gt 0 ] && [ $((i % 3)) -eq 0 ] && type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
-            break
-        fi
         if [ "$nh_why" = resume ] && [ $_nh_nudged = 0 ] && [ $i -eq 3 ]; then
             _nh_nudged=1
-            if [ "$(wifi_state 2>/dev/null)" = 1 ]; then
-                t "net check (resume): wifi still down after 6s, nudging wifid/cmd"
-                vd_timeout 5 lipc-set-prop com.lab126.cmd ensureConnection "wifi" >/dev/null 2>&1 || true
-                vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
-            fi
+            wifi_wake_heal
+        fi
+        if [ $i -gt 0 ] && [ $((i % 3)) -eq 0 ] && { [ "$nh_why" != resume ] || [ $_nh_nudged = 1 ]; } && type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
+            break
         fi
         sleep 2; i=$((i + 1))
     done
+    rm -f "$W/wifi.wason"
     net_frozen && { t "net check ($nh_why): android frozen/saver while waiting, skipping"; return 0; }
     net_host_up || { t "net check ($nh_why): kindle has no network itself, nothing to do"; net_offline_sync none; return 0; }
     net_offline_sync online

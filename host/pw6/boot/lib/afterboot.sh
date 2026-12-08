@@ -385,6 +385,7 @@ after_boot() {
     trust_unlock      # 剪贴板可读（见 trust_unlock）
     # 默认桌面固定为 VeraHome（装了自带“桌面”入口的应用后，系统会让用户重新选）。cmd 走 binder，不起 JVM，约 0.1 秒。
     adb_sh 'cmd package set-home-activity com.veradroid.home/.HomeActivity' >/dev/null 2>&1
+    ! ab_stopping && ( ota_temp_cleanup ) </dev/null >/dev/null 2>&1 3>&- &
     for _md in "$SYS/data/media" "$SYS/data/media/0"; do
         [ ! -L "$_md" ] && [ -d "$_md" ] && chmod 777 "$_md" 2>/dev/null   # init / vold 会把它们改回 770，传书和读书应用都要能进去
     done
@@ -669,5 +670,17 @@ weread_xlog_tmpfs() {
         fi
     done
     [ "$_wx_cnt" -gt 0 ] && t "[weread-tmpfs] mounted $_wx_cnt dir(s) (uid=$_wx_u,gid=$_wx_g, ns=$_wx_ns)"
+    return 0
+}
+
+ota_temp_cleanup() {
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
+        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
+        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+    }
+    [ -n "${VD:-}" ] && {
+        rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true
+        [ -d "$VD/tmp" ] && rm -rf "$VD/tmp"/* 2>/dev/null || true
+    }
     return 0
 }

@@ -108,6 +108,25 @@ rotate_apply() {
     fi
 }
 
+# Ensure /data/data/<pkg>/files (and /data/user/0/<pkg>/files if not symlinked) exists and is owned by the package's
+# real UID from packages.list so statvfs64(context.getFilesDir()) can never fail with ENOENT/EACCES -> 0L.
+app_files_dir_fix() { # pkg
+    case "$1" in ''|*[!A-Za-z0-9._]*) return 0 ;; esac
+    _afd_u=$(awk -v p="$1" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+    case "$_afd_u" in ''|*[!0-9]*) return 0 ;; esac
+    for _afd_base in "$SYS/data/data/$1" "$SYS/data/user/0/$1"; do
+        [ -L "$_afd_base" ] && continue
+        [ -d "$_afd_base" ] || { mkdir -p "$_afd_base" 2>/dev/null && chown "$_afd_u:$_afd_u" "$_afd_base" 2>/dev/null && chmod 700 "$_afd_base" 2>/dev/null; }
+        [ -d "$_afd_base" ] && [ ! -L "$_afd_base" ] || continue
+        _afd_f="$_afd_base/files"
+        [ -L "$_afd_f" ] && continue
+        mkdir -p "$_afd_f" 2>/dev/null || continue
+        chown "$_afd_u:$_afd_u" "$_afd_base" "$_afd_f" 2>/dev/null || true
+        chmod 700 "$_afd_base" "$_afd_f" 2>/dev/null || true
+    done
+    return 0
+}
+
 # 保存诊断并上传。结果写到 $X/ctl/diag.upload.result（ok=0|1、id=服务器上的文件名、error=原因），桌面据此告诉用户。
 # $1 = note：把桌面写好的 $X/ctl/feedback.txt 放进归档（feedback.txt）。内容只当数据拷贝，绝不解释；
 # 最多 4000 字节；是符号链接就不要（ctl 目录别的应用也能写，不能让它借此把 root 才读得到的文件带出去）。
@@ -529,6 +548,13 @@ cmd_listen() {
         wa)      type wa_request >/dev/null 2>&1 && wa_request "$a" ;;   # 管理网页：参数只是一个编号，真正的请求在 VeraHome 的私有目录里
         apply)   settings_apply ;;
         ctlack)  ctl_ack "$a" fifo ;;
+        hostsvc_kick)
+            case "$a" in
+                act.panel|act.home|act.switch|act.appopt|act.back)
+                    ( vd_timeout 8 adb_sh 'am startservice com.veradroid.home/.HostService' >/dev/null 2>&1 || true
+                      usleep 250000 2>/dev/null || sleep 1
+                      [ -e "$X/ctl/$a" ] && : > "$X/ctl/.$a.rk.$$" && mv -f "$X/ctl/.$a.rk.$$" "$X/ctl/$a" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 3>&- & ;;
+            esac ;;
         rotate)  # rotate 0|90|180|270
             case "$a" in 0|90|180|270)
                 vd_conf_set $SYS/settings.conf KFB_ROTATE "$a" || t "settings: could not save KFB_ROTATE (disk full?), settings.conf left as it was"
@@ -563,6 +589,7 @@ cmd_listen() {
                 chmod 777 $SYS/data/media/0 $SYS/data/media/0/WeRead $SYS/data/media/0/Download 2>/dev/null
                 mkdir -p "$SYS/data/media/0/Android/data/$a" 2>/dev/null
                 chmod 777 "$SYS/data/media/0/Android/data/$a" 2>/dev/null
+                app_files_dir_fix "$a"
                 t "appdirs $a: WeRead/Android/data writable" ;;
             esac ;;
         uninstallapp) # 卸载普通应用：宿主 root 跑 pm uninstall，避免 deletePackage 需要 observer
@@ -675,6 +702,12 @@ cmd_listen() {
                   # 装完 / 更新完：按清单停用这个应用的后台组件（appslim.sh；新版本可能换了组件名）
                   case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && appslim_all install
                       type bg_restrict_apply >/dev/null 2>&1 && bg_restrict_apply ;; esac
+                  case "$r" in *Success*)
+                      _inst_d=$(ls -td "$SYS"/data/app/*-[0-9]* 2>/dev/null | head -n 1)
+                      if [ -n "$_inst_d" ]; then
+                          _inst_p=${_inst_d##*/}; _inst_p=${_inst_p%-*}
+                          app_files_dir_fix "$_inst_p"
+                      fi ;; esac
                   case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch
                       type shizuku_start >/dev/null 2>&1 && shizuku_start ;; esac ) 3>&- &
             fi ;;
@@ -707,7 +740,10 @@ cmd_listen() {
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" 3>&- ;;   # bt map/swap/bridge、scan/list/bond/connect/disconnect/unbond/enable/disable（bt.sh，参数在那里校验）
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
         poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
-        wifi)    case "$a" in 0|1) rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set "$a"; status_write ;; esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
+        wifi)    case "$a" in
+                     0) touch "$W/wifi.useroff" 2>/dev/null; rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 0; status_write ;;
+                     1) rm -f $W/wifi.useroff $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 1; status_write ;;
+                 esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
         wifilist)    ( wifi_list ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;   # 参数在 wifi_connect 里校验（十六进制、没有控制字符）；新网络的密码另走管理请求 wifipsk
         wifiscan)    ( wifi_scan ) 3>&- & ;;

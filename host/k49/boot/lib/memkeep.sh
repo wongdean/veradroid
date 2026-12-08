@@ -627,6 +627,7 @@ EOF
 }
 
 # ---- 无可用网络持续超时自动关 Wi-Fi（WIFI_NONET_OFF_MIN；仅无网时计时，已连网从不关，不防居家调试）----
+_wifi_status_sync() { type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true; }
 wifi_nonet_tick() {
     [ "${WIFI_NONET_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.nonet $W/wifi.nonet.chk; return 0; }
     type wifi_set >/dev/null 2>&1 || return 0
@@ -672,7 +673,7 @@ wifi_nonet_tick() {
         if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
             rm -f $W/wifi.nonet; echo "$_wn_up 0" > $W/wifi.nonet.chk; return 0
         fi
-        wifi_set 0 && { rm -f $W/wifi.nonet; echo "$_wn_up 0" > $W/wifi.nonet.chk; t "wifi: no usable network for ${WIFI_NONET_OFF_MIN} min, turned off"; }
+        wifi_set 0 && { rm -f $W/wifi.nonet; echo "$_wn_up 0" > $W/wifi.nonet.chk; t "wifi: no usable network for ${WIFI_NONET_OFF_MIN} min, turned off"; _wifi_status_sync; }
     fi
     return 0
 }
@@ -734,14 +735,14 @@ wifi_idle_tick() {
             rm -f $W/wifi.idle
             return 0
         fi
-        wifi_set 0 && { touch $W/wifi.idleoff; rm -f $W/wifi.idle; t "wifi: idle ${WIFI_IDLE_OFF_MIN} min, turned off (on again at the next app switch)"; }
+        wifi_set 0 && { touch $W/wifi.idleoff; rm -f $W/wifi.idle; t "wifi: idle ${WIFI_IDLE_OFF_MIN} min, turned off (on again at the next app switch)"; _wifi_status_sync; }
     fi
     return 0
 }
 wifi_idle_wake() {
     [ -f $W/wifi.idleoff ] || return 0
     rm -f $W/wifi.idleoff $W/wifi.idle
-    type wifi_set >/dev/null 2>&1 && wifi_set 1 && t "wifi: back on (app switch after idle off)"
+    type wifi_set >/dev/null 2>&1 && wifi_set 1 && { t "wifi: back on (app switch after idle off)"; _wifi_status_sync; }
     return 0
 }
 wifi_saver_off() {
@@ -757,18 +758,20 @@ wifi_saver_off() {
     [ -f $W/wifi.saveroff ] || [ -f $W/wifi.idleoff ] && return 0
     type wifi_set >/dev/null 2>&1 || return 0
     _wifi_busy_guard && return 0
-    if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
-        return 0
+    if type wifi_state >/dev/null 2>&1; then
+        _ws_st=$(wifi_state 2>/dev/null)
+        [ "$_ws_st" = 1 ] && rm -f $W/wifi.useroff
+        [ "$_ws_st" = 0 ] && return 0
     fi
     [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] || return 0
-    wifi_set 0 && { touch $W/wifi.saveroff; t "wifi: saver on, turned off (will restore on wake)"; }
+    wifi_set 0 && { touch $W/wifi.saveroff; t "wifi: saver on, turned off (will restore on wake)"; _wifi_status_sync; }
     return 0
 }
 wifi_saver_wake() {
     [ -f $W/wifi.saveroff ] || return 0
     [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && return 0
     rm -f $W/wifi.saveroff
-    type wifi_set >/dev/null 2>&1 && wifi_set 1 && t "wifi: restored on wake (after saver off)"
+    type wifi_set >/dev/null 2>&1 && wifi_set 1 && { t "wifi: restored on wake (after saver off)"; _wifi_status_sync; }
     return 0
 }
 # 阻止 KFB_TELBLOCK=1 屏蔽 oss.weread.qq.com 后，BusReport 离线备份文件堆积导致每次唤醒循环扫描重试

@@ -380,6 +380,8 @@ st_auto_tick() {
     f=$(df -kP "$SYS" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }')
     st_num "$f" || return 0
     [ "$f" -lt $ST_LOW ] || { rm -f $W/st.full; return 0; }
+    # Online resize2fs already failed after extending the image in this boot: wait for next-boot offline resize2fs
+    [ -f $W/st.online_fail ] && return 0
     # 刚失败过：十分钟内不再试
     if [ -f $W/st.wait ]; then
         now=$(cut -d. -f1 /proc/uptime); [ $((now - $(cat $W/st.wait 2>/dev/null || echo 0))) -lt 600 ] && return 0
@@ -403,7 +405,11 @@ st_auto_tick() {
               st_unlock; st_last ok grow "$from" "$to" auto-online; st_notify "grown $from $to"
           else
               st_unlock; cut -d. -f1 /proc/uptime > $W/st.wait
-              [ "$(st_img_mb)" = "$to" ] && st_notify "pending $to"      # 文件已加长：下次启动把文件系统补上
+              if [ "$(st_img_mb)" -ge "$to" ]; then
+                  echo "$to" > "$ST_PENDING"
+                  touch "$W/st.online_fail"
+                  st_notify "pending $to"      # 文件已加长但在线 resize2fs 失败：锁定不再重复加长，下次启动离线补上
+              fi
           fi ) </dev/null >/dev/null 2>&1 3>&- &
     else
         echo "$to" > $ST_PENDING; st_notify "pending $to"

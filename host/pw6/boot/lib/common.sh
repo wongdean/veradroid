@@ -211,12 +211,35 @@ wifi_set() { # 0|1
     wd=$(wifi_dis wifi)
     if [ -n "$wd" ]; then
         wn=$(wifi_dis wan); [ "$1" = 1 ] && wv=0 || wv=1
-        echo "{ wan = (${wn:-0}), wifi = ($wv) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1
+        echo "{ wan = (${wn:-0}), wifi = ($wv) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || return $?
         # 用户明确要开 Wi-Fi 而飞行模式开着：只有关掉飞行模式 Wi-Fi 才会真的开（蓝牙按 Kindle 自己的规则恢复）
-        [ "$1" = 1 ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)" = 0 ] && vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1
+        if [ "$1" = 1 ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)" = 0 ]; then
+            vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1
+        else
+            return 0
+        fi
     else vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable "$1"; fi
 }
+# 只修“不一致”：Kindle 认为 Wi-Fi 开着，wifid 却停着（原系统显示开着却搜不到网络、重启也不好）；Kindle 认为关着时不动。
+wifi_wifid_heal() {
+    [ "$(wifi_state 2>/dev/null)" = 1 ] || return 0
+    [ "$(vd_timeout 5 lipc-get-prop com.lab126.wifid enable 2>/dev/null | tr -d ' \r\n')" = 0 ] || return 0
+    vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
+    type t >/dev/null 2>&1 && t "wifi: wifid enable was 0 while Kindle Wi-Fi is on, handed back (enable=1)"
+    return 0
+}
 wifi_restore_iface() {
+    if [ -f "$W/wifi.useroff" ]; then
+        rm -f "$W/wifi.saveroff" "$W/wifi.idleoff" 2>/dev/null
+        # 用户在 VeraDroid 里手关 Wi-Fi：回 Kindle 时清除界面看不到的 disableInterfaces，改为可直接在 Kindle 设置点开的飞行模式
+        if [ "$(wifi_dis wifi)" = 1 ]; then
+            wn=$(wifi_dis wan)
+            echo "{ wan = (${wn:-0}), wifi = (0) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || true
+            vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 0 >/dev/null 2>&1 || true
+            type t >/dev/null 2>&1 && t "wifi: user turned wifi off in VeraDroid; handed back to Kindle as airplane mode, cleared disableInterfaces"
+        fi
+        return 0
+    fi
     wd=$(wifi_dis wifi)
     if [ -n "$wd" ]; then
         wn=$(wifi_dis wan)
