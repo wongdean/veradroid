@@ -230,8 +230,26 @@ swapon_prio() { # <prio> <dev_or_file>
     swapon -p "$1" "$2" 2>/dev/null || swapon "$2" 2>/dev/null
 }
 KSM_SYS=${KSM_SYS:-/sys/kernel/mm/ksm}
+ksm_want() {
+    case "${KSM:-auto}" in
+        0|off) return 1 ;;
+        1|on) return 0 ;;
+        *)
+            type lowmem_ram >/dev/null 2>&1 && lowmem_ram && return 0
+            _km_mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+            [ -n "$_km_mt" ] && [ "$_km_mt" -lt 700000 ] 2>/dev/null ;;
+    esac
+}
 ksm_on() {
     [ -w "$KSM_SYS/run" ] || return 0
+    if ! ksm_want; then
+        [ "$(cat "$KSM_SYS/run" 2>/dev/null)" = 1 ] && {
+            [ -f "$W/ksm.state" ] || echo 1 > "$W/ksm.state" 2>/dev/null || true
+            echo 0 > "$KSM_SYS/run" 2>/dev/null || true
+        }
+        t "ksm: off (KSM=${KSM:-auto}, >=700MB RAM)"
+        return 0
+    fi
     [ -f "$W/ksm.state" ] || cat "$KSM_SYS/run" > "$W/ksm.state" 2>/dev/null || true
     [ -w "$KSM_SYS/pages_to_scan" ] && echo 64 > "$KSM_SYS/pages_to_scan" 2>/dev/null || true
     [ -w "$KSM_SYS/sleep_millisecs" ] && echo 500 > "$KSM_SYS/sleep_millisecs" 2>/dev/null || true
@@ -509,27 +527,51 @@ readahead_restore() {
 }
 
 # 保护桌面（com.veradroid.home, -700）和前台运行中的微信读书（com.tencent.weread.eink, -500）：降低 512MB 机型 LMK 误杀风险
+_wfp_alive_adj() { # pkg_cache_file target_adj
+    [ -r "$1" ] || return 1
+    _wa_ok=0
+    read -r _wa_pids < "$1" 2>/dev/null || return 1
+    [ -n "$_wa_pids" ] || return 1
+    for _wa_p in $_wa_pids; do
+        [ -r "/proc/$_wa_p/oom_score_adj" ] || return 1
+        read -r _wa_cur < "/proc/$_wa_p/oom_score_adj" 2>/dev/null || return 1
+        [ "$_wa_cur" = "$2" ] || return 1
+        _wa_ok=1
+    done
+    [ "$_wa_ok" = 1 ]
+}
 weread_fg_protect() {
-    for _vh_id in $(pidof com.veradroid.home 2>/dev/null); do
-        case "$_vh_id" in ''|*[!0-9]*) continue ;; esac
-        [ -w "/proc/$_vh_id/oom_score_adj" ] || continue
-        _vh_cur=; read -r _vh_cur < "/proc/$_vh_id/oom_score_adj" 2>/dev/null || continue
-        case "$_vh_cur" in ''|-700|*[!0-9-]*) continue ;; esac
-        if [ "$_vh_cur" -gt -700 ] 2>/dev/null; then
-            echo -700 > "/proc/$_vh_id/oom_score_adj" 2>/dev/null || true
+    if ! _wfp_alive_adj "$W/wfp.home" -700; then
+        _vh_pids=$(pidof com.veradroid.home 2>/dev/null)
+        if [ -n "$_vh_pids" ]; then
+            echo "$_vh_pids" > "$W/wfp.home"
+            for _vh_id in $_vh_pids; do
+                case "$_vh_id" in ''|*[!0-9]*) continue ;; esac
+                [ -w "/proc/$_vh_id/oom_score_adj" ] || continue
+                _vh_cur=; read -r _vh_cur < "/proc/$_vh_id/oom_score_adj" 2>/dev/null || continue
+                case "$_vh_cur" in ''|-700|*[!0-9-]*) continue ;; esac
+                if [ "$_vh_cur" -gt -700 ] 2>/dev/null; then
+                    echo -700 > "/proc/$_vh_id/oom_score_adj" 2>/dev/null || true
+                fi
+            done
+        else
+            rm -f "$W/wfp.home"
         fi
-    done
-    _wfp_pids=$(pidof com.tencent.weread.eink 2>/dev/null)
-    [ -n "$_wfp_pids" ] || return 0
-    for _wfp_id in $_wfp_pids; do
-        case "$_wfp_id" in ''|*[!0-9]*) continue ;; esac
-        [ -w "/proc/$_wfp_id/oom_score_adj" ] || continue
-        _wfp_cur=; read -r _wfp_cur < "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || continue
-        case "$_wfp_cur" in ''|-500|*[!0-9-]*) continue ;; esac
-        if [ "$_wfp_cur" -le 100 ] 2>/dev/null; then
-            echo -500 > "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || true
-        fi
-    done
+    fi
+    if ! _wfp_alive_adj "$W/wfp.weread" -500; then
+        _wfp_pids=$(pidof com.tencent.weread.eink 2>/dev/null)
+        [ -n "$_wfp_pids" ] || { rm -f "$W/wfp.weread"; return 0; }
+        echo "$_wfp_pids" > "$W/wfp.weread"
+        for _wfp_id in $_wfp_pids; do
+            case "$_wfp_id" in ''|*[!0-9]*) continue ;; esac
+            [ -w "/proc/$_wfp_id/oom_score_adj" ] || continue
+            _wfp_cur=; read -r _wfp_cur < "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || continue
+            case "$_wfp_cur" in ''|-500|*[!0-9-]*) continue ;; esac
+            if [ "$_wfp_cur" -le 100 ] 2>/dev/null; then
+                echo -500 > "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || true
+            fi
+        done
+    fi
     return 0
 }
 

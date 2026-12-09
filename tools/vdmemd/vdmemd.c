@@ -132,6 +132,7 @@ typedef struct {
     int idle_demoted;
     int boosted;
     int boosted_count;
+    int64_t last_boost_ms;
     BoostedTid boosted_tids[MAX_BOOSTED_TIDS];
     int last_adj;
     int is_parasite;
@@ -165,6 +166,11 @@ static const char *g_touch_ts_path = "/dev/shm/veradroid/kfb/touch_ts";
 static const char *g_compact_path = "/proc/sys/vm/compact_memory";
 static int g_compact_disabled = 0;
 static int g_last_tick_frozen = 0;
+static int g_last_tick_avail_mb = 9999;
+static int64_t g_last_tick_touch_ms = 0;
+static uint64_t g_last_tick_pgmaj_delta = 0;
+static int g_last_tick_pending_bg = 0;
+static int64_t g_start_ms = 0;
 static const volatile uint64_t *g_touch_ts_map = NULL;
 static int64_t g_touch_ts_retry_ms = -10000;
 static int64_t g_last_parasite_kill_ms = 0;
@@ -928,6 +934,7 @@ static ProcEntry *find_or_add_proc(pid_t pid, const char *pkg, const char *cmdli
                 g_procs[i].idle_demoted = 0;
                 g_procs[i].boosted = 0;
                 g_procs[i].boosted_count = 0;
+                g_procs[i].last_boost_ms = 0;
                 g_procs[i].is_parasite = 0;
                 g_procs[i].kill_sent = 0;
                 snprintf(g_procs[i].pkg, sizeof(g_procs[i].pkg), "%s", pkg);
@@ -1006,14 +1013,17 @@ static void usage(const char *prog)
 static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                         uint64_t *prev_pgmaj, int *have_pgmaj, int64_t *last_kill_ms)
 {
+    (void)gen;
     if (android_is_frozen()) {
         g_last_tick_frozen = 1;
+        g_last_tick_pending_bg = 0;
         return;
     }
     g_last_tick_frozen = 0;
 
     int cur_total_mb = total_mb, cur_avail_mb = 9999;
     (void)read_meminfo(&cur_total_mb, &cur_avail_mb);
+    g_last_tick_avail_mb = cur_avail_mb;
 
     uint64_t cur_pgmaj = *prev_pgmaj;
     uint64_t pgmaj_delta = 0;
@@ -1023,9 +1033,12 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
         *prev_pgmaj = cur_pgmaj;
         *have_pgmaj = 1;
     }
+    g_last_tick_pgmaj_delta = pgmaj_delta;
 
     int64_t touch_ts = read_touch_ts_ms(now);
+    g_last_tick_touch_ms = touch_ts;
     int in_touch_sprint = (touch_ts > 0 && now >= touch_ts && (now - touch_ts) < TOUCH_SPRINT_MS);
+    int pending_bg = 0;
 
     char fg_pkg[MAX_PKG_LEN];
     fg_pkg[0] = '\0';
@@ -1057,10 +1070,18 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
 
         DIR *pd = opendir(g_proc_root);
         if (pd) {
+            int pd_fd = dirfd(pd);
+            int use_stat_uid = (pd_fd >= 0 && strcmp(g_proc_root, "/proc") == 0);
             struct dirent *de;
             while ((de = readdir(pd)) != NULL) {
                 if (!isdigit((unsigned char)de->d_name[0]))
                     continue;
+                /* Fast-skip host/kernel/system PIDs without opening /proc/<pid>/status + ns/pid on real /proc */
+                if (use_stat_uid) {
+                    struct stat st;
+                    if (fstatat(pd_fd, de->d_name, &st, 0) != 0 || st.st_uid < 10000)
+                        continue;
+                }
                 pid_t pid = (pid_t)strtol(de->d_name, NULL, 10);
                 if (pid <= 1 || pid == getpid())
                     continue;
@@ -1117,6 +1138,8 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                         e->kill_sent = 1;
                         g_last_parasite_kill_ms = now;
                         parasite_note_kill(cmdline);
+                    } else if (!e->kill_sent) {
+                        pending_bg = 1;
                     }
                     continue;
                 }
@@ -1135,9 +1158,13 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                     }
                     if (e->idle_demoted)
                         restore_proc_idle(e);
-                    if (!e->boosted || (gen & 15u) == 0u) {
+                    if (!e->boosted ||
+                        (e->boosted_count < 2 &&
+                         (now - e->first_seen_ms) < 20000 &&
+                         (now - e->last_boost_ms) >= 3000)) {
                         boost_proc_fg(e);
                         e->boosted = 1;
+                        e->last_boost_ms = now;
                     }
                 } else {
                     if (e->boosted || e->boosted_count > 0) {
@@ -1167,12 +1194,15 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                                     fprintf(stderr, "vdmemd: freeze bg pid=%d pkg=%s adj=%d\n", (int)pid, pkg, adj);
                             }
                         }
+                        if (!e->frozen)
+                            pending_bg = 1;
                     }
                 }
             }
             closedir(pd);
         }
         prune_dead_procs(gen);
+        g_last_tick_pending_bg = pending_bg;
 
         /* B. 256MB (MemTotal < 400MB) single-task exclusive escort:
          * when foreground is a 3rd-party reading app, SIGKILL other cached (adj >= 900) 3rd-party bg apps. */
@@ -1211,10 +1241,12 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                         n1 + n2, cur_avail_mb, fadvise_thresh_mb);
         }
 
-        /* D. Reading-idle async memory compaction (avoid Direct Compaction stall on page turn) */
+        /* D. Reading-idle async memory compaction (avoid Direct Compaction stall on page turn);
+         * on >700MB devices only compact when avail drops below 25% to avoid waking every 3 min while reading. */
+        int compact_pct = (cur_total_mb > 700) ? 25 : 40;
         if (touch_ts > 0 && now >= touch_ts && (now - touch_ts) >= COMPACT_IDLE_MS &&
             (g_last_compact_ms == 0 || (now - g_last_compact_ms) >= COMPACT_COOLDOWN_MS) &&
-            cur_total_mb > 0 && cur_avail_mb * 100 < cur_total_mb * 40) {
+            cur_total_mb > 0 && cur_avail_mb * 100 < cur_total_mb * compact_pct) {
             if (trigger_compact_memory() == 0) {
                 g_last_compact_ms = now;
                 if (g_verbose)
@@ -1349,6 +1381,7 @@ int main(int argc, char **argv)
     int have_pgmaj = (read_pgmajfault(&prev_pgmaj) == 0);
     int64_t last_kill_ms = 0;
     uint32_t gen = 0;
+    g_start_ms = mono_ms();
 
     if (g_verbose) {
         fprintf(stderr, "vdmemd: start work=%s ctl=%s total=%dMB emer=%dMB freeze=%d grace=%ds interval=%dms\n",
@@ -1365,7 +1398,24 @@ int main(int argc, char **argv)
         if (g_once || g_stop)
             break;
 
-        int sleep_ms = g_last_tick_frozen ? 2000 : g_interval_ms;
+        int sleep_ms = g_interval_ms;
+        if (g_last_tick_frozen) {
+            sleep_ms = 2000;
+        } else if (g_last_tick_avail_mb >= g_emer_mb * 2 && g_last_tick_pgmaj_delta == 0) {
+            int64_t idle_ms = (g_last_tick_touch_ms > 0 && now >= g_last_tick_touch_ms)
+                ? (now - g_last_tick_touch_ms)
+                : (now - g_start_ms);
+            if (total_mb > 640) {
+                if (!g_last_tick_pending_bg && idle_ms >= 15000 && sleep_ms < 4000)
+                    sleep_ms = 4000;
+                else if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 2000)
+                    sleep_ms = 2000;
+                else if (idle_ms >= 3000 && sleep_ms < 1000)
+                    sleep_ms = 1000;
+            } else if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 1000) {
+                sleep_ms = 1000;
+            }
+        }
         struct timespec req;
         req.tv_sec = sleep_ms / 1000;
         req.tv_nsec = (long)(sleep_ms % 1000) * 1000000L;

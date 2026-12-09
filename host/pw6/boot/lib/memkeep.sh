@@ -107,6 +107,17 @@ mem_keep_tick() {
         echo 1 > $MEMKEEP_CG/memory.move_charge_at_immigrate 2>/dev/null
         t "memkeep: cgroup vdkeep (swappiness 0) for home / ime${MEM_KEEP_APPS:+ / $MEM_KEEP_APPS}"
     fi
+    _mk_up=
+    if [ -r "${WIFI_UPTIME:-/proc/uptime}" ]; then
+        read -r _mk_up _ < "${WIFI_UPTIME:-/proc/uptime}" 2>/dev/null; _mk_up=${_mk_up%%.*}
+        case "$_mk_up" in ''|*[!0-9]*) _mk_up= ;; esac
+    fi
+    if [ -n "$_mk_up" ] && [ -r $W/memkeep.t ]; then
+        read -r _mk_pt _ < $W/memkeep.t 2>/dev/null
+        case "$_mk_pt" in ''|*[!0-9]*) _mk_pt= ;; esac
+        [ -n "$_mk_pt" ] && [ "$_mk_up" -ge "$_mk_pt" ] && [ $((_mk_up - _mk_pt)) -lt 60 ] && return 0
+    fi
+    [ -n "$_mk_up" ] && echo "$_mk_up" > $W/memkeep.t
     for mk_p in com.veradroid.home com.veradroid.ime $(echo "$MEM_KEEP_APPS" | tr ',' ' ') $(mem_knob_pkgs KEEPALIVE 1); do
         for mk_id in $(pidof "$mk_p" 2>/dev/null); do
             grep -qx "$mk_id" $MEMKEEP_CG/cgroup.procs 2>/dev/null || echo "$mk_id" > $MEMKEEP_CG/cgroup.procs 2>/dev/null
@@ -289,7 +300,7 @@ mem_fg() {
     [ "$mf_locked" = 1 ] && memfg_unlock
     [ "$mf_changed" = 1 ] || return 0
     wifi_idle_wake
-    [ "$mf_new" = home ] && mem_keep_tick
+    [ "$mf_new" = home ] && { rm -f $W/memkeep.t; mem_keep_tick; }
     if [ "$mf_sched" = 1 ]; then
         ( sleep "${BG_FREEZE_DELAY:-15}"; bg_freeze_sweep ) </dev/null >/dev/null 2>&1 &
     fi

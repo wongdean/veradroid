@@ -408,6 +408,23 @@ wd_settings_sync() {
         type settings_load >/dev/null 2>&1 && settings_load
     fi
 }
+wd_sleep_for() {
+    if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then echo 60; return 0; fi
+    if [ -f $W/booted ] && [ ! -f $W/fwd.id ] && [ ! -f $W/adbfwd.id ] &&
+       [ ! -f $X/home/settings.new ] && [ ! -f $X/ctl/settings.new ]; then
+        _ws_busy=0
+        if [ -f $W/dl.active ]; then
+            _ws_dl=$(stat -c %Y "$W/dl.active" 2>/dev/null || stat -f %m "$W/dl.active" 2>/dev/null || echo 0)
+            [ $(( $(date +%s) - _ws_dl )) -lt 35 ] && _ws_busy=1
+        fi
+        [ "$_ws_busy" = 0 ] && [ "$(sed -n 's/^state=//p' $X/ctl/compile.status 2>/dev/null)" = running ] && _ws_busy=1
+        if [ "$_ws_busy" = 0 ] && [ -e $X/lasttouch ]; then
+            _ws_lt=$(stat -c %Y "$X/lasttouch" 2>/dev/null || stat -f %m "$X/lasttouch" 2>/dev/null || echo 0)
+            [ $(( $(date +%s) - _ws_lt )) -ge 60 ] && { echo ${WD_IDLE_S:-45}; return 0; }
+        fi
+    fi
+    echo 20
+}
 watchdog() {
     # PERF: poll every 60s while frozen to cut host wakeups. FIFO cmd.sh still handles UI.
     # MEM: re-apply kernel LMK each tick (lab126 can reset minfree).
@@ -417,14 +434,23 @@ watchdog() {
     wd_conf_mt=
     [ -n "$SYS" ] && [ -f "$SYS/settings.conf" ] && wd_conf_mt=$(stat -c %Y "$SYS/settings.conf" 2>/dev/null || stat -f %m "$SYS/settings.conf" 2>/dev/null)
     wd_tick=0
+    wd_low_t=0
     while :; do
-        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then sleep_for=60; else sleep_for=20; fi
+        sleep_for=$(wd_sleep_for)
         sleep $sleep_for
         kill -0 $P 2>/dev/null || { t "system exited"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; break; }
         wd_tick=$((wd_tick + 1))
+        wd_low=0
+        wd_up_s=
+        [ -r "${WD_UPTIME:-/proc/uptime}" ] && read -r wd_up_s _ < "${WD_UPTIME:-/proc/uptime}" 2>/dev/null
+        wd_up_s=${wd_up_s%%.*}
+        case "$wd_up_s" in
+            ''|*[!0-9]*) [ $((wd_tick % 3)) -eq 1 ] && wd_low=1 ;;
+            *) if [ "$wd_up_s" -lt "$wd_low_t" ] || [ $((wd_up_s - wd_low_t)) -ge 60 ]; then wd_low=1; wd_low_t=$wd_up_s; fi ;;
+        esac
         wd_settings_sync
         lmk_kernel_tune 2>/dev/null || true
-        if [ $((wd_tick % 3)) -eq 1 ] || [ $sleep_for -ge 60 ]; then
+        if [ "$wd_low" = 1 ] || [ $sleep_for -ge 60 ]; then
             host_oom_protect
             var_guard; pm_pending_guard
             log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536
@@ -450,8 +476,13 @@ watchdog() {
             # 桌面 / 输入法不换出、后台应用定时停止（memkeep.sh）
             type mem_keep_tick >/dev/null 2>&1 && { mem_keep_tick; bg_stop_tick; wifi_idle_tick; }
             # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
-            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。pid 变了就重新设一次。
-            ss=$(pidof system_server 2>/dev/null); ss=${ss%% *}
+            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。先用 $W/ss.pid + /proc/<pid>/comm 零 fork 校验，变了再查 pidof。
+            ss=; _wss=; [ -r $W/ss.pid ] && read -r _wss < $W/ss.pid 2>/dev/null
+            if [ -n "$_wss" ] && [ -r "/proc/$_wss/comm" ]; then
+                read -r _wcm < "/proc/$_wss/comm" 2>/dev/null
+                [ "$_wcm" = system_server ] && ss=$_wss
+            fi
+            [ -n "$ss" ] || { ss=$(pidof system_server 2>/dev/null); ss=${ss%% *}; }
             if [ -n "$ss" ]; then
                 _ss_st=; [ -r "/proc/$ss/stat" ] && read -r _ss_st < "/proc/$ss/stat" || true
                 case "${_ss_st#*) }" in
@@ -477,17 +508,17 @@ watchdog() {
         if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
             type net_watch_tick >/dev/null 2>&1 && net_watch_tick    # Kindle 的网络变了 / 定时：从 Android 里查一次网络（network.sh）
-            [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1 && bgnice_tick     # 后台应用降优先级（bgnice.sh）
-            [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
-            [ -f $W/booted ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
+            [ "$wd_low" = 1 ] && [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1 && bgnice_tick     # 后台应用降优先级（bgnice.sh）
+            [ "$wd_low" = 1 ] && [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
+            [ "$wd_low" = 1 ] && [ -f $W/booted ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
             [ -f $W/booted ] && type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
         fi
         [ -f $W/saver_frozen ] || { type bat_log >/dev/null 2>&1 && bat_log; }
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; else bat_poke_tick; fi
-        # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后立刻触发
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
+        # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后每 >=60s 触发
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ "$wd_low" = 1 ] && type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
         # 系统盘快满了就自动扩（storage.sh）。冻结时不做。
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { [ "$wd_low" = 1 ] && type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
         # 书 / 媒体目录放在 Kindle 空间时，vfat 掉线要把目录盖成只读空目录（media.sh）
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { type media_guard >/dev/null 2>&1 && media_guard; }
         # 桌面的备用通道（fix/input-display-1126，同 pw6 / k49）：ctl/cmd 没人读时，桌面把用户点的 回 Kindle / 重启 / 关机 / 诊断 写成它自己
