@@ -607,7 +607,7 @@ def main():
             f.seek(y * W * 4 + 800 * 4); f.write(bytes([96, 96, 96, 255]) * 224)
     b.send('P 0'); time.sleep(1.0)
     r, txt = b.refreshes(m)
-    qp = [x for x in r if x['wfm'] == WFM_REAGL and x['full'] == 1]
+    qp = [x for x in r if x['wfm'] == WFM_GL16 and x['full'] == 1]
     check('epd: quality pass' in txt and len(qp) == 1 and qp[0]['w'] < 400 and qp[0]['h'] < 400,
           f'disjoint clean GL16 cover does not bloat dirty DU QPASS box ({[(x["w"], x["h"], x["wfm"], x["full"]) for x in r]})')
     # 4) Genuine 2-step progressive update on the same cover still triggers localized QPASS
@@ -621,9 +621,36 @@ def main():
             f.seek(y * W * 4 + 32 * 4); f.write(bytes([80, 80, 80, 255]) * 224)
     m = b.mark(); b.send('P 0'); time.sleep(1.0)
     r, txt = b.refreshes(m)
-    qp = [x for x in r if x['wfm'] == WFM_REAGL and x['full'] == 1]
+    qp = [x for x in r if x['wfm'] == WFM_GL16 and x['full'] == 1]
     check('epd: quality pass' in txt and len(qp) == 1 and qp[0]['w'] < 400,
           f'2-step progressive cover load triggers localized QPASS only ({[(x["w"], x["h"], x["wfm"], x["full"]) for x in r]})')
+    # 5) IMG 0 disables QPASS completely (no secondary refresh on progressive cover load)
+    b.send('IMG 0'); time.sleep(0.2)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 544):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([160, 160, 160, 255]) * 224)
+    b.send('P 0'); time.sleep(0.25)
+    with open(b.shm, 'r+b') as f:
+        for y in range(224, 420):
+            f.seek(y * W * 4 + 32 * 4); f.write(bytes([64, 64, 64, 255]) * 224)
+    m = b.mark(); b.send('P 0'); time.sleep(1.0)
+    r, txt = b.refreshes(m)
+    check('epd: quality pass' not in txt,
+          f'IMG 0 suppresses secondary image QPASS ({[(x["w"], x["h"], x["wfm"], x["full"]) for x in r]})')
+    b.close()
+
+    print('== half-screen bottom sheet (WeRead comments/Thoughts) non-flashing GL16 PARTIAL')
+    b = Bridge(binary, ['--mode', '0', '--flash', '10', '--clean', '0', '--qpass', '0'])
+    b.page(); time.sleep(0.6)
+    m = b.mark()
+    for step in range(3):
+        b.fill(H // 2, H)
+        b.send('P 0')
+        time.sleep(0.35)
+    time.sleep(0.6)
+    r, txt = b.refreshes(m)
+    check(len(r) >= 2 and all(x['wfm'] == WFM_GL16 and x['full'] == 0 and x['flash'] == 0 for x in r),
+          f'half-screen bottom sheet uses non-flashing GL16 PARTIAL (never REAGL FULL): {[(x["w"], x["h"], x["wfm"], x["full"], x["flash"]) for x in r]}')
     b.close()
 
     print('FAILED: %d' % fails if fails else 'all passed')

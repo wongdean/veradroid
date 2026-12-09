@@ -246,7 +246,12 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         # "fg home"，宿主的命令监听写 $W/appprof.pkg；任务栈通知写的 $X/fg 有时晚好几秒，两个哪个先到都算；最多 1.5 秒），
         # 不先闪一下上次那个应用的画面；前台本来就是桌面（或要开的是某个应用）就马上放开（共享缓冲 $X/fb 里就是冻结前的最后一帧）。
         # 闪刷（FULL）而不是 REDRAW：直接从 Kindle 的书库换到 Android 的画面，不闪会留残影（以前由“正在恢复”那一屏的清屏顶着）。
-        if [ "$APP" = home ] && [ "$(head -n 1 $X/fg 2>/dev/null)" != com.veradroid.home ]; then
+        # 从默认入口（home）恢复：默认留在冻结前的界面，不再把人带回桌面（#96）；THAW_HOME=1 时照旧回桌面
+        if [ "$APP" = home ] && [ "${THAW_HOME:-0}" != 1 ]; then
+            THAW_OPENED=1; _thp=$(cat $W/appprof.pkg 2>/dev/null)
+            [ -n "$_thp" ] && type appprof_fg >/dev/null 2>&1 && appprof_fg "$_thp"
+            t "thaw: staying in ${_thp:-the app that was in front} (THAW_HOME=0)"
+        elif [ "$APP" = home ] && [ "$(head -n 1 $X/fg 2>/dev/null)" != com.veradroid.home ]; then
             open_app; THAW_OPENED=1
             i=0; while [ $i -lt 30 ] && [ "$(cat $W/appprof.pkg 2>/dev/null)" != home ] && [ "$(head -n 1 $X/fg 2>/dev/null)" != com.veradroid.home ]; do usleep 50000; i=$((i + 1)); done
             usleep 150000      # 报到（onResume）以后桌面这一帧还要画出来

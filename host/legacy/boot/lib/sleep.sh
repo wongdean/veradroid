@@ -358,6 +358,11 @@ sleep_reconcile() {
         echo active > $W/sleep.cur
         return 0
     fi
+    # 正在返回 Kindle（do_exit 拿着 exiting 锁、还没冻好）：ctl/sleep 是它挡上的、冻结器正处在 FREEZING，不是屏保卡住
+    if [ -d $W/exiting ] && [ ! -f $W/frozen ]; then
+        sr_ep=$(cat $W/exiting/pid 2>/dev/null)
+        [ -n "$sr_ep" ] && kill -0 "$sr_ep" 2>/dev/null && return 0
+    fi
     sr_stuck=0
     if [ "$sr_s" = active ] && [ ! -f $W/frozen ]; then
         if [ -f $W/saver_frozen ] || [ -f $W/saver_nofreeze ] || [ -f $X/ctl/sleep ] || [ "$(freezer_state)" != THAWED ]; then
@@ -367,8 +372,9 @@ sleep_reconcile() {
     [ "$sr_s" != "$sr_c" ] || [ "$sr_stuck" = 1 ] || return 0
     if [ "$sr_s" = active ]; then usleep 300000 2>/dev/null || sleep 1; else sleep 2; fi
     [ "$(sleep_state)" = "$sr_s" ] || return 0
-    t "sleep: powerd is ${sr_s} (${sr_raw}) but VeraDroid had ${sr_c:-nothing}${sr_stuck:+ (stuck saver/frozen state)}: applying ${sr_s}"
-    sleep_plog "reconcile pstate=${sr_raw} cur=${sr_c:-none}${sr_stuck:+ stuck} -> ${sr_s}"
+    sr_stk=; [ "$sr_stuck" = 1 ] && sr_stk=1
+    t "sleep: powerd is ${sr_s} (${sr_raw}) but VeraDroid had ${sr_c:-nothing}${sr_stk:+ (stuck saver/frozen state)}: applying ${sr_s}"
+    sleep_plog "reconcile pstate=${sr_raw} cur=${sr_c:-none}${sr_stk:+ stuck} -> ${sr_s}"
     sleep_apply "$sr_s"
 }
 # 屏保中（Android 冻着、显示桥被 ctl/sleep 挡着）：不再订阅事件，隔一小段时间问一次 powerd 的 state，醒来了就立刻处理。

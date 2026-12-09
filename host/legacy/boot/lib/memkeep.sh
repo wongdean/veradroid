@@ -711,7 +711,15 @@ wifi_idle_tick() {
     wifi_nonet_tick
     [ "${WIFI_IDLE_OFF_MIN:-0}" -gt 0 ] 2>/dev/null || { rm -f $W/wifi.idle; return 0; }
     type wifi_dev >/dev/null 2>&1 && type wifi_set >/dev/null 2>&1 || return 0
-    [ -f $W/wifi.idleoff ] && return 0
+    if [ -f $W/wifi.idleoff ]; then
+        wi_lt=$(stat -c %Y "$X/lasttouch" 2>/dev/null || stat -f %m "$X/lasttouch" 2>/dev/null || echo 0)
+        wi_ot=$(stat -c %Y "$W/wifi.idleoff" 2>/dev/null || stat -f %m "$W/wifi.idleoff" 2>/dev/null || echo 0)
+        if [ "$wi_lt" -gt "$wi_ot" ] 2>/dev/null; then
+            rm -f $W/wifi.idleoff $W/wifi.idle
+            wifi_set 1 && { t "wifi: back on (screen touched after idle off)"; _wifi_status_sync; }
+        fi
+        return 0
+    fi
     if _wifi_busy_guard; then
         rm -f $W/wifi.idle; return 0
     fi
@@ -730,6 +738,10 @@ wifi_idle_tick() {
         wi_since=$wi_now
     fi
     echo "$wi_now $wi_b $wi_since" > $W/wifi.idle
+    if [ -e "$X/lasttouch" ]; then
+        wi_lt=$(stat -c %Y "$X/lasttouch" 2>/dev/null || stat -f %m "$X/lasttouch" 2>/dev/null || echo 0)
+        [ $(( $(date +%s) - wi_lt )) -lt $((WIFI_IDLE_OFF_MIN * 60)) ] 2>/dev/null && return 0
+    fi
     if [ $((wi_now - wi_since)) -ge $((WIFI_IDLE_OFF_MIN * 60)) ]; then
         if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 0 ]; then
             rm -f $W/wifi.idle

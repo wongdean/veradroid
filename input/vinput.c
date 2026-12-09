@@ -128,7 +128,7 @@
 static int W = 1272, H = 1696, EDGE = 60, EDGE_TOP = -1, TOUCH_DEBUG = 0, WINDOW_MS = 80, CORNER = 160, CORNER_MS = 2000, GESTURES = 1, EDGE_BACK = 1;
 static const char *LOGF = "/dev/null", *ACT = "", *FLAGF = NULL, *INJECT = NULL, *GCONF = NULL, *FGF = NULL;
 /* per-gesture switches (--gconf) */
-static int G_EDGE_BACK = 1, G_EDGE_PANEL = 1, G_TWO_TAP = 1, G_TWO_LONG = 1, G_TWO_BACK = 1, G_TWO_SLIDE = 1;
+static int G_EDGE_BACK = 1, G_EDGE_PANEL = 1, G_TWO_TAP = 1, G_TWO_LONG = 1, G_TWO_BACK = 1, G_TWO_SLIDE = 1, G_HINT = 1;
 static int G_TAP = 1, G_TAP_KEY = KEY_VOLUMEDOWN;   /* bezel double tap (gesture_tap) -> this key, see the header */
 static int tapfd = -1;
 static const char *PTDEV = NULL;
@@ -196,7 +196,7 @@ static void gconf_load(void)
     long long sig = !ok ? -1 : (long long)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000 + (long long)st.st_size * 7919;
     if (sig == gconf_sig) return;
     gconf_sig = sig;
-    G_EDGE_BACK = G_EDGE_PANEL = G_TWO_TAP = G_TWO_LONG = G_TWO_BACK = G_TWO_SLIDE = 1; G_BACK_EXCLUDE[0] = 0; G_EDGE_SENS = 1;
+    G_EDGE_BACK = G_EDGE_PANEL = G_TWO_TAP = G_TWO_LONG = G_TWO_BACK = G_TWO_SLIDE = G_HINT = 1; G_BACK_EXCLUDE[0] = 0; G_EDGE_SENS = 1;
     G_TAP = 1; G_TAP_KEY = KEY_VOLUMEDOWN; snprintf(G_CORNERS, sizeof(G_CORNERS), "all");
     PT_MAP = PT_MAP_CLI; PT_SWAP = PT_SWAP_CLI;
     G_AUTO_ROTATE = (ACCELDEV && ACCELDEV[0]) ? 1 : 0;
@@ -216,6 +216,7 @@ static void gconf_load(void)
             else if (!strcmp(line, "G_TWO_LONG")) G_TWO_LONG = b;
             else if (!strcmp(line, "G_TWO_BACK")) G_TWO_BACK = b;
             else if (!strcmp(line, "G_TWO_SLIDE")) G_TWO_SLIDE = b;
+            else if (!strcmp(line, "G_HINT")) G_HINT = b;
             else if (!strcmp(line, "G_TAP")) G_TAP = b;
             else if (!strcmp(line, "PT_MAP")) PT_MAP = ptmap_parse(v);
             else if (!strcmp(line, "PT_SWAP")) PT_SWAP = b;
@@ -394,7 +395,7 @@ static void action(const char *name, const char *arg)
 static void back_key(void)
 {
     key_tap(KEY_BACK);
-    action("hint", "back");
+    if (G_HINT) action("hint", "back");
 }
 
 /* ---- touch state ---- */
@@ -692,23 +693,39 @@ static void epd_dir(int dir)
 }
 static void emit_tap_dir(int sx, int dx, int dy)
 {
-    if (abs(dx) <= 80 && abs(dy) <= 80) epd_dir(sx < W / 3 ? 3 : 2);
+    /* 中间三分之一的点按：微信读书等阅读器在这里呼出菜单、打开书评 / 想法，不是翻页。以前也发了方向提示，
+       随后的整页变化就按翻页播动画、记页数（QQ 群 #103：点开书评也播翻页动画）。现在只记“有输入”，并让显示桥 1.5 秒内不把整页变化当翻页 */
+    if (abs(dx) <= 80 && abs(dy) <= 80 && sx >= W / 3 && sx < W - W / 3) { epd_cmd("TOUCH\n"); epd_cmd("NOFLIP 1500\n"); return; }
+    if (abs(dx) <= 80 && abs(dy) <= 80) epd_dir(sx < W / 3 ? 13 : 12);
     else if (abs(dx) >= abs(dy)) epd_dir(dx < 0 ? 2 : 3);
     else epd_dir(dy < 0 ? 1 : 0);
 }
 
-/* ---- touch boost (see the header) ---- */
+/* ---- touch boost (persistent sysfs FDs + multi-policy + boostpulse) ---- */
 static long long boost_until = 0;          /* 0 = not boosted (or finger still down) */
 static long long boost_t0 = 0;             /* when boost_begin raised scaling_min_freq */
 #define BOOST_HOLD_MAX_MS 1500             /* safety cap: never lock CPU at max freq if a finger rests or a lift is missed */
+#define MAX_BOOST_POL 2
 static int boost_on = 0;
 static int prev_any = 0;
-static char boost_orig[24];
 static unsigned long n_boost = 0;
-static char CPUFREQ_MIN[160], CPUFREQ_MAX[160];   /* empty = no --cpufreq: boost off */
+typedef struct {
+    char min_path[160];
+    char max_path[160];
+    char orig[24];
+    char max_cache[24];
+    long long max_ts;
+    int min_fd;        /* persistent O_RDWR FD on real /sys/ (zero open/close per tap) */
+    int boosted;
+} BoostPol;
+static BoostPol boost_pols[MAX_BOOST_POL];
+static int n_boost_pols = 0;
+static int boostpulse_fd = -1;
+static int boostpulse_probed = 0;
+
 static int sysfs_read(const char *path, char *buf, int len)
 {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     int n = read(fd, buf, len - 1);
     close(fd);
@@ -718,25 +735,98 @@ static int sysfs_read(const char *path, char *buf, int len)
 }
 static int sysfs_write(const char *path, const char *v)
 {
-    int fd = open(path, O_WRONLY | O_TRUNC);   /* O_TRUNC: no effect on sysfs, needed for the plain files of the test */
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);   /* O_TRUNC: no effect on sysfs, needed for the plain files of the test */
     if (fd < 0) return -1;
     int r = write(fd, v, strlen(v));
     close(fd);
     return r < 0 ? -1 : 0;
 }
+static void boost_add_policy(const char *dir)
+{
+    if (!dir || !dir[0] || n_boost_pols >= MAX_BOOST_POL) return;
+    BoostPol *p = &boost_pols[n_boost_pols];
+    memset(p, 0, sizeof(*p));
+    snprintf(p->min_path, sizeof(p->min_path), "%s/scaling_min_freq", dir);
+    snprintf(p->max_path, sizeof(p->max_path), "%s/scaling_max_freq", dir);
+    p->max_ts = -100000;
+    p->min_fd = -1;
+    /* Keep persistent FD only for real /sys/ nodes (unit tests use plain files expecting O_TRUNC) */
+    if (strncmp(p->min_path, "/sys/", 5) == 0) {
+        p->min_fd = open(p->min_path, O_RDWR | O_CLOEXEC);
+    }
+    n_boost_pols++;
+}
+static int pol_read_min(BoostPol *p, char *buf, int len)
+{
+    if (p->min_fd >= 0) {
+        ssize_t n = pread(p->min_fd, buf, (size_t)(len - 1), 0);
+        if (n > 0) {
+            buf[n] = 0; buf[strcspn(buf, "\r\n")] = 0;
+            return (int)n;
+        }
+    }
+    return sysfs_read(p->min_path, buf, len);
+}
+static int pol_write_min(BoostPol *p, const char *v)
+{
+    if (p->min_fd >= 0) {
+        size_t vl = strlen(v);
+        if (pwrite(p->min_fd, v, vl, 0) == (ssize_t)vl) return 0;
+    }
+    return sysfs_write(p->min_path, v);
+}
+static void boost_probe_pulse(void)
+{
+    if (boostpulse_probed) return;
+    boostpulse_probed = 1;
+    static const char *const paths[] = {
+        "/sys/devices/system/cpu/cpufreq/interactive/boostpulse",
+        "/sys/devices/system/cpu/cpufreq/ondemand/boostpulse",
+    };
+    for (int i = 0; i < 2; i++) {
+        int fd = open(paths[i], O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) { boostpulse_fd = fd; break; }
+    }
+}
 static void boost_begin(void)
 {
-    if (BOOST_MS <= 0 || boost_on || !CPUFREQ_MIN[0]) return;
-    char mx[24];
-    if (sysfs_read(CPUFREQ_MIN, boost_orig, sizeof(boost_orig)) < 0) return;
-    if (BOOST_KHZ > 0) snprintf(mx, sizeof(mx), "%d", BOOST_KHZ);
-    else if (sysfs_read(CPUFREQ_MAX, mx, sizeof(mx)) < 0) return;
-    if (atol(mx) <= atol(boost_orig)) return;       /* already there (or capped below the minimum: powersave) */
-    if (sysfs_write(CPUFREQ_MIN, mx) == 0) { boost_on = 1; boost_t0 = now_ms(); n_boost++; }
+    if (BOOST_MS <= 0 || boost_on || n_boost_pols <= 0) return;
+    boost_probe_pulse();
+    if (boostpulse_fd >= 0) {
+        ssize_t r_ = pwrite(boostpulse_fd, "1", 1, 0);
+        (void)r_;
+    }
+    long long now = now_ms();
+    int any = 0;
+    for (int i = 0; i < n_boost_pols; i++) {
+        BoostPol *p = &boost_pols[i];
+        char mx[24];
+        if (pol_read_min(p, p->orig, sizeof(p->orig)) < 0) continue;
+        if (BOOST_KHZ > 0) snprintf(mx, sizeof(mx), "%d", BOOST_KHZ);
+        else {
+            if (!p->max_cache[0] || now - p->max_ts >= 60000) {
+                if (sysfs_read(p->max_path, p->max_cache, sizeof(p->max_cache)) < 0) continue;
+                p->max_ts = now;
+            }
+            snprintf(mx, sizeof(mx), "%s", p->max_cache);
+        }
+        if (atol(mx) <= atol(p->orig)) continue;       /* already there (or capped below the minimum: powersave) */
+        if (pol_write_min(p, mx) == 0) { p->boosted = 1; any = 1; }
+    }
+    if (any) { boost_on = 1; boost_t0 = now; n_boost++; }
 }
 static void boost_end(void)
 {
-    if (boost_on && sysfs_write(CPUFREQ_MIN, boost_orig) < 0) logf_("boost: could not put scaling_min_freq back to %s", boost_orig);
+    if (boost_on) {
+        for (int i = 0; i < n_boost_pols; i++) {
+            BoostPol *p = &boost_pols[i];
+            if (p->boosted) {
+                if (pol_write_min(p, p->orig) < 0)
+                    logf_("boost: could not put %s back to %s", p->min_path, p->orig);
+                p->boosted = 0;
+            }
+        }
+    }
     boost_on = 0; boost_until = 0; boost_t0 = 0;
 }
 
@@ -774,19 +864,25 @@ static const char *IDLE_MARK = NULL, *IDLE_FZ = NULL, *SLIRP_PID = NULL, *TOUCH_
 static unsigned long n_thaw = 0;
 static void idle_thaw(void)
 {
-    if (TOUCH_STAMP) { int fd = open(TOUCH_STAMP, O_WRONLY | O_CREAT, 0644); if (fd >= 0) { futimens(fd, NULL); close(fd); } }
-    if (!IDLE_MARK || !IDLE_FZ || access(IDLE_MARK, F_OK) != 0) return;
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
-    if (sysfs_write(IDLE_FZ, "THAWED") < 0) logf_("idle thaw: cannot write %s: %s", IDLE_FZ, strerror(errno));
-    if (SLIRP_PID) {
-        char pb[24];
-        if (sysfs_read(SLIRP_PID, pb, sizeof(pb)) > 0 && atoi(pb) > 1) kill(atoi(pb), SIGCONT);
+    if (IDLE_MARK && IDLE_FZ && access(IDLE_MARK, F_OK) == 0) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        if (sysfs_write(IDLE_FZ, "THAWED") < 0) logf_("idle thaw: cannot write %s: %s", IDLE_FZ, strerror(errno));
+        if (SLIRP_PID) {
+            char pb[24];
+            if (sysfs_read(SLIRP_PID, pb, sizeof(pb)) > 0 && atoi(pb) > 1) kill(atoi(pb), SIGCONT);
+        }
+        unlink(IDLE_MARK);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        n_thaw++;
+        logf_("idle thaw in %ld us", (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000);
     }
-    unlink(IDLE_MARK);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    n_thaw++;
-    logf_("idle thaw in %ld us", (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000);
+    if (TOUCH_STAMP) {
+        if (utimensat(AT_FDCWD, TOUCH_STAMP, NULL, 0) < 0 && errno == ENOENT) {
+            int fd = open(TOUCH_STAMP, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (fd >= 0) close(fd);
+        }
+    }
 }
 
 /* ---- scroll hints (see the header) ---- */
@@ -1053,12 +1149,13 @@ static void handle_frame(struct input_event *fr, int n)
     int active = count_active();
     int lifted_all = (!active && prev_any);
     (void)down_edge;
-    if (active && !prev_any) {        /* first finger down: boost before anything else (the gconf may switch it off) */
+    if (active && !prev_any) {        /* first finger down: thaw + boost + prime epd before anything else */
         idle_thaw();                  /* the container first: the frame below goes to its input reader */
-        gconf_load();
+        if (md != IDLE) gconf_load(); /* rot_frame() already loaded gconf when md == IDLE */
         boost_begin();
         boost_until = 0;              /* held while a finger is down */
         scroll_sent = 0;
+        epd_cmd("TOUCH\n");           /* prime epd last_input_ms on finger-down so fast_page / settle bypass fires immediately */
     } else if (lifted_all) {
         if (boost_on) boost_until = now_ms() + BOOST_MS;
         epd_cmd("TOUCH\n");          /* an input event: the bridge counts only page turns that follow one (FLIPINPUT) */
@@ -1086,12 +1183,11 @@ static void handle_frame(struct input_event *fr, int n)
             int as = active_slot();
             if (as < 0 || as >= MAXSLOT) as = 0;
             int sx = sl[as].sx >= 0 ? sl[as].sx : sl[as].x, sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
-            gconf_load();
-            /* bottom-edge swipe-up: in thirds mode (left/middle/right), G_BACK_EXCLUDE only excludes the 'back' third
-               so middle swipe-up (home / exit to launcher) always works even inside WeRead! */
+            /* bottom-edge swipe-up: when foreground app is in G_BACK_EXCLUDE (e.g. WeRead),
+               pass all bottom-edge swipes straight through to the app (including thirds mode middle=home)
+               so swiping up for the app's bottom toolbar never kicks the user back to the launcher. */
             int excl = back_excluded();
-            int eb = EDGE_BACK && G_EDGE_BACK && active == 1 && sy > H - EDGE;
-            if (eb && excl && !(gest && G_EDGE_THIRDS)) eb = 0;
+            int eb = EDGE_BACK && G_EDGE_BACK && !excl && active == 1 && sy > H - EDGE;
             long long now = now_ms();
             /* keep the Kindle from sleeping while the screen is being used; defer fork/exec until lift so touch-down has 0 delay */
             if (now - last_poke > 20000) { last_poke = now; poke_due = 1; }
@@ -1104,8 +1200,7 @@ static void handle_frame(struct input_event *fr, int n)
             eb_third = -1;
             if (eb && gest && G_EDGE_THIRDS) {
                 int t = sx < W / 3 ? 0 : sx >= W - W / 3 ? 2 : 1;
-                if (excl && !strcmp(G_EB[t], "back")) eb = 0;
-                else if (eb_none(t) && eb_none(3)) eb = 0;   /* nothing bound here: an ordinary touch for Android */
+                if (eb_none(t) && eb_none(3)) eb = 0;   /* nothing bound here: an ordinary touch for Android */
                 else eb_third = t;
             }
             if (active >= 2 && !two_any()) {    /* every two-finger gesture off: Android gets them (pinch) */
@@ -1272,7 +1367,9 @@ static void handle_frame(struct input_event *fr, int n)
         eb_armed(active, 1);
         break;
     }
-    /* scroll hint: one finger that Android is getting moved past the slop */
+    /* scroll hint + velocity (VEL <px/s> normalized to 1272px width, rate-limited to 50 ms) */
+    static int vel_lx = -1, vel_ly = -1;
+    static long long vel_t = 0;
     if (!scroll_sent && !dz_on && SCROLL_PX > 0 && active == 1 && (md == PASS || md == EDGE_FWD || md == IDLE)) {
         int as = active_slot();
         if (as >= 0 && as < MAXSLOT && sl[as].active) {
@@ -1281,11 +1378,29 @@ static void handle_frame(struct input_event *fr, int n)
             if (thr < 4) thr = 4;
             if (sx >= 0 && sy >= 0 && (abs(sl[as].x - sx) > thr || abs(sl[as].y - sy) > thr)) {
                 epd_cmd("SCROLL 1\n"); scroll_sent = 1; n_scroll++;
+                vel_lx = sl[as].x; vel_ly = sl[as].y; vel_t = now_ms();
                 if (TOUCH_DEBUG) logf_("scroll begin (%d,%d -> %d,%d)", sx, sy, sl[as].x, sl[as].y);
             }
         }
+    } else if (scroll_sent == 1 && active == 1 && (md == PASS || md == EDGE_FWD || md == IDLE)) {
+        int as = active_slot();
+        if (as >= 0 && as < MAXSLOT && sl[as].active) {
+            long long nt = now_ms();
+            if (vel_t > 0 && nt - vel_t >= 50) {
+                long long dt = nt - vel_t;
+                int dist = abs(sl[as].x - vel_lx) + abs(sl[as].y - vel_ly);
+                int pw_norm = PW > 0 ? PW : 1272;
+                int vel = (int)((long long)dist * 1000LL * 1272LL / (dt * pw_norm));
+                char vbuf[32];
+                snprintf(vbuf, sizeof(vbuf), "VEL %d\n", vel);
+                epd_cmd(vbuf);
+                vel_lx = sl[as].x; vel_ly = sl[as].y; vel_t = nt;
+            } else if (vel_t == 0) {
+                vel_lx = sl[as].x; vel_ly = sl[as].y; vel_t = nt;
+            }
+        }
     }
-    if (scroll_sent && (active == 0 || active >= 2 || md == SWALLOW || md == TWO || md == EDGE_ARM)) { epd_cmd("SCROLL 0\n"); scroll_sent = active ? 2 : 0; }
+    if (scroll_sent && (active == 0 || active >= 2 || md == SWALLOW || md == TWO || md == EDGE_ARM)) { epd_cmd("SCROLL 0\n"); scroll_sent = active ? 2 : 0; vel_t = 0; vel_lx = -1; vel_ly = -1; }
     android_check();
 }
 
@@ -1660,6 +1775,35 @@ static void inject_cmd(int fd)
     }
 }
 
+/* In Direct-Boot (Amazon framework skipped), PW6 gesturetapd runs with lis2du12 double-tap enabled by default
+   even when the user disabled Double Tap in Kindle Settings. Suppress bezel/back-tap unless the user explicitly
+   wrote G_TAP=1 in their persistent settings.conf. */
+static int direct_boot_tap_suppressed(void)
+{
+    if (access("/dev/shm/veradroid/direct-boot.active", F_OK) != 0 &&
+        access("/dev/shm/veradroid-mini/direct-boot.active", F_OK) != 0)
+        return 0;
+    static const char *confs[] = {
+        "/mnt/base-us/system/veradroid/settings.conf",
+        "/mnt/base-us/system/veradroid-mini/settings.conf",
+        "/mnt/base-us/veradroid/settings.conf",
+        "/mnt/base-us/veradroid-mini/settings.conf",
+    };
+    char buf[128];
+    for (size_t i = 0; i < sizeof(confs) / sizeof(confs[0]); i++) {
+        FILE *f = fopen(confs[i], "r");
+        if (!f) continue;
+        while (fgets(buf, sizeof(buf), f)) {
+            if (!strncmp(buf, "G_TAP=1", 7) && (buf[7] == '\n' || buf[7] == '\r' || buf[7] == '\0' || buf[7] == ' ')) {
+                fclose(f);
+                return 0;
+            }
+        }
+        fclose(f);
+    }
+    return 1;
+}
+
 /* gesture_tap (see the header): every key press is one bezel double tap */
 static void tap_read(void)
 {
@@ -1669,7 +1813,10 @@ static void tap_read(void)
         if (n == (ssize_t)sizeof(ev)) {
             if (ev.type != EV_KEY || ev.value != 1) continue;
             gconf_load();
-            if (paused || !G_TAP || (FLAGF && access(FLAGF, F_OK) == 0)) { logf_("tap key %d ignored", ev.code); continue; }
+            if (paused || !G_TAP || (FLAGF && access(FLAGF, F_OK) == 0) || direct_boot_tap_suppressed()) {
+                logf_("tap key %d ignored", ev.code);
+                continue;
+            }
             logf_("bezel tap (key %d) -> key %d", ev.code, G_TAP_KEY);
             touch_ts_bump();
             idle_thaw();
@@ -1808,8 +1955,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--touch-ts") && i + 1 < argc) TOUCH_TS_PATH = argv[++i];
         else if (!strcmp(argv[i], "--cpufreq") && i + 1 < argc) {   /* cpufreq dir of the CPU(s) to boost, e.g. /sys/devices/system/cpu/cpu0/cpufreq */
             const char *d = argv[++i];
-            snprintf(CPUFREQ_MIN, sizeof(CPUFREQ_MIN), "%s/scaling_min_freq", d);
-            snprintf(CPUFREQ_MAX, sizeof(CPUFREQ_MAX), "%s/scaling_max_freq", d);
+            boost_add_policy(d);
+            /* Auto-probe secondary big.LITTLE policy4 on multi-cluster MTK SoCs */
+            if (strncmp(d, "/sys/", 5) == 0 && !strstr(d, "policy4") &&
+                access("/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq", W_OK) == 0) {
+                boost_add_policy("/sys/devices/system/cpu/cpufreq/policy4");
+            }
         }
         else if (!strcmp(argv[i], "--proto") && i + 1 < argc) {
             const char *v = argv[++i];
@@ -1927,7 +2078,7 @@ int main(int argc, char **argv)
             int dy = sl[as].y - sy;
             dl = t_down + edge_hold_for(md, dy);
         }
-        else if (md == EDGE_ARM) dl = now_t + 10;
+        else if (md == EDGE_ARM) dl = arm_t + G_EB_HOLD_MS;
         else if (md == TWO && !two_done && G_TWO_LONG) dl = two_t0 + 2000;
         else if ((md == PASS || md == EDGE_FWD) && !corner_fired && CORNER_MS > 0 && count_active() == 1) dl = t_down + CORNER_MS;
         if (dl >= 0) {

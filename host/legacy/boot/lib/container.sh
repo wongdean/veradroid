@@ -705,6 +705,44 @@ run_in_ns() {
         mkdir -p $R/data/media/0/KindleFonts $R/data/media/0/Fonts
         [ -d /usr/java/lib/fonts ] && mount --bind /usr/java/lib/fonts $R/data/media/0/KindleFonts && mount -o remount,ro,bind $R/data/media/0/KindleFonts 2>/dev/null || true
         [ -d $VD/fonts ] && mount --bind $VD/fonts $R/data/media/0/Fonts
+        # 挂载 Kindle 原生用户字体目录（/mnt/base-us/fonts），只读绑进 Android 与微信读书子目录（保持 /sdcard/WeRead/Fonts 本身可写）；
+        # Android FUSE 会屏蔽符号链接，因此同时在 /sdcard/WeRead/Fonts/ 顶层按文件只读 bind-mount（最多 16 个 .ttf/.otf/.ttc），0 字节占用且 FUSE 可见。
+        if [ -d /mnt/base-us/fonts ] && [ ! -L /mnt/base-us/fonts ]; then
+            mkdir -p $R/data/media/0/KindleUserFonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null
+            chmod 777 $R/data/media/0/WeRead $R/data/media/0/WeRead/Fonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/KindleUserFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/KindleUserFonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null || true
+            # KOReader 选“系统字体”时扫的是存储根目录的 fonts/（会进子目录），看不到上面的 KindleUserFonts（QQ 群 #104，KT6）：
+            # 再只读挂一份到 fonts/Kindle。只挂子目录，不盖住用户自己放在 fonts/ 里的字体
+            mkdir -p $R/data/media/0/fonts/Kindle 2>/dev/null && mount --bind /mnt/base-us/fonts $R/data/media/0/fonts/Kindle 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/fonts/Kindle 2>/dev/null || true
+            for _wf in $R/data/media/0/WeRead/Fonts/*; do
+                [ -L "$_wf" ] && rm -f "$_wf" 2>/dev/null || true
+                if [ -f "$_wf" ] && [ ! -s "$_wf" ] && ! grep -q " $_wf " /proc/mounts 2>/dev/null; then
+                    rm -f "$_wf" 2>/dev/null || true
+                fi
+            done
+            _wf_n=0
+            for _kf in /mnt/base-us/fonts/*; do
+                [ -f "$_kf" ] || continue
+                _kfn=${_kf##*/}
+                case "$_kfn" in
+                    *.ttf|*.TTF|*.otf|*.OTF|*.ttc|*.TTC)
+                        [ "$_wf_n" -ge 16 ] && break
+                        _wt="$R/data/media/0/WeRead/Fonts/$_kfn"
+                        [ -L "$_wt" ] && rm -f "$_wt" 2>/dev/null || true
+                        if [ -s "$_wt" ] && ! grep -q " $_wt " /proc/mounts 2>/dev/null; then
+                            continue
+                        fi
+                        : > "$_wt" 2>/dev/null || continue
+                        if mount --bind "$_kf" "$_wt" 2>/dev/null; then
+                            mount -o remount,ro,bind "$_wt" 2>/dev/null || true
+                            _wf_n=$((_wf_n + 1))
+                        else
+                            rm -f "$_wt" 2>/dev/null || true
+                        fi ;;
+                esac
+            done
+        fi
         chmod 777 $R/data/media/0/Fonts 2>/dev/null
         sysfont_mount        # 系统字体（SYSTEM_FONT）：上面 sysfont_prepare 准备好的才绑
         hosts_mount          # 容器 /etc/hosts（hosts_prepare）

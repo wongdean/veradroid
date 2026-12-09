@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * veradroid-epd: e-ink display bridge for VeraDroid.
  *
@@ -83,8 +84,7 @@
  *     STATS                   log the refresh counters
  *     QUIT
  * NEVER send EPDC_FLAG_SCRLL_START/MID/END (0x60/0x20/0x40) to hwtcon_v2: on a real PW6 one START + MID + END sequence
- * left the driver's dispatch thread stuck for good (every later update timed out after 5 s, only a reboot cleared it;
- * docs/official-source-review.md 1.1). Nothing in this file sets flags other than SKIP_CFA / dithering / swipe.
+ * left the driver's dispatch thread stuck for good (every later update timed out after 5 s, only a reboot cleared it). Nothing in this file sets flags other than SKIP_CFA / dithering / swipe.
  * While <ctl>/sleep exists, updates are dropped (the Kindle screensaver is on screen).
  *
  * <shm> is a file of 2 pages of RGBX8888 (created here if it does not exist).
@@ -95,7 +95,7 @@
  *                        [--vw <visible width>] [--pwrdown <ms>] [--skip-cfa 0|1] [--pace 0|1] [--clean <ms>]
  *                        [--lightf 0..3] [--darken 0|1]
  *
- * Waveforms (checked against Amazon's GPL kernel sources, docs/official-source-review.md):
+ * Waveforms (checked against Amazon's GPL kernel sources):
  *   MediaTek hwtcon (PW5/KT5/KT6/Scribe/PW6/Colorsoft, drivers/misc/mediatek/hwtcon_v2):
  *     DU(1) fast 2-level; GC16(2) with PARTIAL is turned by the driver into GC16_PARTIAL(10); GL16(3);
  *     REAGL = GLR16(4): the driver's own page-turn choice is GLR16 + UPDATE_MODE_FULL (hwtcon_extra_feature.c), and
@@ -138,6 +138,7 @@
 #include <string.h>
 #include <strings.h>
 #include <linux/fb.h>
+#include <linux/input.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
@@ -168,6 +169,9 @@ static const uint8_t *fb2map = NULL;
 static char fb2path[600];
 #define PAGE_Y8 3
 static int g_y8 = 0;               /* --y8 1: Y8 (1B/px) zero-copy direct path from hwcomposer (forced off on color panels) */
+static const char *g_stylus_dev = NULL; /* --stylus /dev/input/eventN: Wacom EMR direct ink overlay (KS3/KSC) */
+static int g_stylus_ink = 1;            /* --stylus-ink 0|1 / FIFO STYLUS 0|1 */
+static int g_stylus_active = 0;         /* 1 while pen is actively dragging ink on screen */
 static const uint8_t *fby8map = NULL;
 static char fby8path[600];
 static int fby8_ok(void)
@@ -211,6 +215,7 @@ static const uint8_t *page_base(const uint8_t *shm, int page)
 }
 static double g_gamma = 1.3;
 static int g_invert = 0;      /* 1: invert the picture (white on black) */
+static int g_dark_frame = 0;  /* 1 when g_invert == 0 and current frame is dark-majority (>60% luma < 64) */
 static int g_lightf = 0;      /* 浅色过滤 0 off, 1 weak, 2 medium, 3 strong: light pixels become pure white (build_lut) */
 static int g_darken = 0;      /* 深色加深: 1 = darker curve for everything that is not filtered to white */
 static int flash_every = 0;   /* full flashing refresh every N page flips, 0 = never by count */
@@ -233,7 +238,7 @@ static long long flash_t0 = 0;           /* when the flip that reached the count
    ripple, a key after a key) waited 120 ms more. Now, when the frames of the batch name their rows (P n y0 y1, from
    hwcomposer.kindle) and those rows are less than a fifth of the screen, the first merge window is settle_first ms; when
    another frame comes inside it, or the change is large (a scroll, an animation, a page), the full settle_ms is used.
-   Measured on PW6 (mode 3, KFB_SETTLE 120): a small change 200 ms after a refresh, frame -> panel done 432 -> 350 ms. */
+   Measured on a test PW6 (mode 3, KFB_SETTLE 120): a small change 200 ms after a refresh, frame -> panel done 432 -> 350 ms. */
 static int settle_first = 40;
 /* Burst fast mode (SCROLLDU <ms>, --scroll-du; 0 = off, the default): while large frames keep coming (a scroll or drag:
    a large frame within flip_gap_ms of the previous one) they go out with DU (1-bit, ~134 ms on a PW6) instead of
@@ -243,7 +248,7 @@ static int settle_first = 40;
 static int burst_du_ms = 0;
 static int burst_dirty = 0;
 static int g_burst = 0;              /* set while the frame being drawn is a continuation of a burst */
-/* Touch scroll mode (SCROLL from veradroid-input, SCROLLDELAY, SCROLLSTYLE; the Onyx Boox way, docs/boox-host.md).
+/* Touch scroll mode (SCROLL from veradroid-input, SCROLLDELAY, SCROLLSTYLE).
    Guessing a scroll from frame timing (SCROLLDU) only switches to DU after the second large frame and cannot tell a
    scroll from a page turn. veradroid-input knows: a single finger that moved past the touch slop is dragging, so it
    sends SCROLL 1 then, and SCROLL 0 when the finger goes up. While the finger drags - and while the fling that follows
@@ -253,10 +258,10 @@ static int g_burst = 0;              /* set while the frame being drawn is a con
    during which the app drew nothing (a tap that wobbled, a reader that turns its page on the lift) leaves scroll mode
    at the lift, so the page that follows keeps its normal waveform. Style 2 (per app, opt-in): nothing is drawn during
    the drag, the newest picture goes out once after it. */
-static int scroll_delay_ms = 500;    /* 0 = SCROLL hints are ignored; 500 measured on PW6 (docs/boox-host.md) */
+static int scroll_delay_ms = 500;    /* 0 = SCROLL hints are ignored; 500 measured on a test PW6 */
 static int scroll_style = 1;
 static void set_rt(int prio, const char *who);
-static int scroll_a2 = 0;    /* SCROLLWFM 1 / --scroll-a2 1: touch-scroll frames go out as A2 instead of DU (docs/follow-finger.md) */
+static int scroll_a2 = 0;    /* SCROLLWFM 1 / --scroll-a2 1: touch-scroll frames go out as A2 instead of DU */
 static int scroll_on = 0, scroll_frames = 0, scroll_dirty = 0, g_scroll = 0, scroll_raw_y8 = 0;
 static long long scroll_t_on = 0, scroll_t_off = 0, scroll_last = 0;
 static unsigned long n_scroll_frames = 0, n_scroll_clean = 0, n_scroll_held = 0;
@@ -345,6 +350,7 @@ static int no_reagl = 0;      /* i.MX EPDC with a 4-bit waveform file: REAGL doe
 /* Kindle MTK 硬件滑动动画：整页变化时让控制器把新画面滑进来（和 Kindle 原生翻页同一套 P2SW/REAGL），而不是整屏闪一下。
    anim_mode: 0 关，1 跟随 DIR/手势，2 左，3 右，4 上，5 下，6 自动前后页（仅左右）；变化面积超过 anim_min_pct% 才动画。 */
 static int anim_mode = 0;      /* default off: synchronous full-frame refresh (no directional swipe ripple) */
+static int anim_dir_raw = 2;   /* raw DIR from vinput: 0..3 = swipe, 12/13 = tap (for mode 7 one-hand) */
 static int anim_dir = 2;       /* MTK_SWIPE_DIR_LEFT */
 static int anim_steps = 12;
 static int anim_min_pct = 60;
@@ -444,7 +450,7 @@ static int hold_pct = 3;
    (晋江 7.1.9: ~6 frames 80 ms apart) start the turn with a strip along the left or right edge (the new page, or its shadow,
    coming in: 136x1696 at x 1120), then the full page, then sometimes the shadow leaving and the header / page number.
    The first frame after a quiet moment used to go out at once (a tap must answer quickly), so every turn was a DU strip,
-   a REAGL page and one or two small refreshes: 2-8 refreshes, ~1 s (PW6, KFB_MODE 3). Now a first frame whose change is
+   a REAGL page and one or two small refreshes: 2-8 refreshes, ~1 s (a test PW6, KFB_MODE 3). Now a first frame whose change is
    such an edge strip (nearly the full height and at most 2/5 of the width, touching the left or right edge - or the same
    turned for top / bottom) is held; every frame that follows replaces it, and the newest picture is drawn once no frame
    came for anim_quiet_ms (at most anim_max_ms after the first). Drawers and menus that slide in from an edge are merged
@@ -491,12 +497,14 @@ static int clean_ms = 0;      /* CLEAN: 16-gray clean-up after fast refreshes, 0
 static int cl_x0, cl_y0, cl_x1, cl_y1, cl_valid = 0;   /* panel area last drawn with DU and not cleaned yet */
 static long long cl_last = 0;
 static int g_cleaning = 0;
-static inline int clean_active(void) { return clean_ms > 0 || burst_dirty || ui_mode == 2; }
-static inline int clean_delay_ms(void) { return clean_ms > 0 ? clean_ms : (ui_mode == 2 ? 1200 : burst_du_ms); }
+/* CLEAN <ms> controls 16-gray cleanup after DU updates; never override an explicit CLEAN 0 (e.g. Mini KFB_SMOOTH=1)
+   just because ui_mode == 2, otherwise every page turn triggers a full-screen M_REAGL/GL16 flash 320 ms later. */
+static inline int clean_active(void) { return clean_ms > 0 || burst_dirty; }
+static inline int clean_delay_ms(void) { return clean_ms > 0 ? clean_ms : burst_du_ms; }
 /* REAGL <pct> / --reagl-min: in the balanced mode a frame whose changed area is at least this share of the screen is drawn
    with REAGL (16 grays, cleans ghosts, 205 ms on a PW6) instead of DU (2 levels, 134 ms, leaves the old picture shining
    through when it replaces text: the "ghost under the pulled-down panel"). 85 = the old rule (only near-full-screen changes);
-   35 since fix/epd-flash: a page turn (35 % = page_pct) gets one 16-gray REAGL instead of 1-bit DU strips (PW6, 多看 at a large
+   35 since fix/epd-flash: a page turn (35 % = page_pct) gets one 16-gray REAGL instead of 1-bit DU strips (a test PW6, 多看 at a large
    font: DU strips 412 ms tap -> panel done, REAGL 426 ms). */
 static int reagl_min = 35;
 /* HINT <ms> <pct>: for the next <ms>, frames that change at least <pct> % of the screen use REAGL (one shot, from VeraHome when
@@ -504,6 +512,7 @@ static int reagl_min = 35;
    page underneath shone through). Page turns outside the window keep the normal rule. */
 static int hint_pct = 0;
 static int frame_big = 0;
+static int frame_sheet = 0;   /* non-page half-screen sheet/popup (GL16 PARTIAL, never flashing REAGL FULL) */
 static unsigned long n_sent = 0;   /* refreshes sent to the panel */
 static const char *timing_flag = NULL;   /* when this file exists, wait for the panel after each refresh and log how long it took */
 static int g_noanim = 0;                 /* set around forced whole-screen redraws: no hardware swipe (show_page_rows) */
@@ -527,6 +536,10 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
     int one = anim_next, od = once_dir, os = once_steps;
     anim_next = 0; once_dir = -1;
     if (flash || !g_is_mtk || !swipe_ok || swipe_paused()) return 0;
+    /* MTK hardware swipe (P2SW) forces the driver's GLR16 waveform; when stock Kindle is in day mode
+       while VeraDroid/Android is in dark/inverted mode, day GLR16 flashes black->white->black on every turn.
+       Skip hardware swipe on dark/inverted frames so set_wfm() uses non-flashing GL16 PARTIAL. */
+    if (g_invert || g_dark_frame) return 0;
     if (anim_in_flight()) return 0;   /* one swipe in flight at a time (10 s cap: its wait may never be reported) */
     if (one && od >= 0) {
         if (swipe_ok == 2) return 0;   /* KFB_SWIPE=2: one-shots off, page turns only */
@@ -555,6 +568,7 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
     case 4: dir = 1; break;   /* up */
     case 5: dir = 0; break;   /* down */
     case 6: dir = (anim_dir == 3) ? 3 : 2; break;   /* auto prev/next: horizontal only */
+    case 7: dir = (anim_dir_raw == 3) ? 3 : 2; break; /* one-hand mode: any tap = next (2), only prev swipe (3) = prev */
     default: break;           /* 1: follow DIR from the touch daemon */
     }
     dir = rot_dir(dir);
@@ -585,6 +599,7 @@ static int imx_swipe_draw(const uint8_t *gray_src, int x, int y, int w, int h, F
     case 4: dir = 1; break;   /* up */
     case 5: dir = 0; break;   /* down */
     case 6: dir = (anim_dir == 3) ? 3 : 2; break;   /* auto prev/next: horizontal only */
+    case 7: dir = (anim_dir_raw == 3) ? 3 : 2; break; /* one-hand mode: any tap = next (2), only prev swipe (3) = prev */
     default: break;           /* 1: follow DIR from the touch daemon */
     }
     dir = rot_dir(dir);
@@ -652,7 +667,7 @@ static void on_sig(int s) { (void)s; quit = 1; }
    hardware dithering adds nothing there: the filtered areas are flat white, their diffs vanish and they stop counting
    towards the "large change" that picks REAGL / the KFB_FLASH page count. */
 static const int lightf_t[4] = { 256, 235, 220, 200 };
-/* Text edges (2026-11-20, community "画质 + 跟随 still a little jagged"; fb captures of a test page on PW6, docs/text-sharpness.md):
+/* Text edges (2026-11-20, community "画质 + 跟随 still a little jagged"; fb captures of a test page on a test device, docs/text-sharpness.md):
    the anti-aliased edge of a glyph is a ramp of grays, and the panel keeps 16 of them. Two things in this curve cut that
    ramp off:
    - the light filter was a hard cut on every pixel: the light half of every glyph's edge (source >= threshold) became
@@ -668,7 +683,7 @@ static const int lightf_t[4] = { 256, 235, 220, 200 };
 static int lf_on = 0;                 /* the light filter is applied by lightf_pass, not by the table */
 static uint8_t lf_ct = 255, lf_cd = 255;   /* curve value of the threshold / of threshold - LIGHTF_EDGE (not inverted) */
 static int lut_is_id = 0;             /* 1 when lut[i] == i for all i (skip redundant second-pass LUT in NEON) */
-static int g_dark_frame = 0;          /* 1 when g_invert == 0 and current frame is dark-majority (>60% luma < 64) */
+static int rgba_sig_valid = 0;
 static uint8_t lut_day[256], lut_dark[256];
 
 static void lut_update_id(void)
@@ -676,6 +691,7 @@ static void lut_update_id(void)
     int id = 1;
     for (int i = 0; i < 256; i++) if (lut[i] != (uint8_t)i) { id = 0; break; }
     lut_is_id = id;
+    rgba_sig_valid = 0;
 }
 
 static void build_lut(double gamma)
@@ -888,7 +904,67 @@ static void y8_fast_scroll_rows(const uint8_t *src, int w, int y0, int y1, uint8
     for (; i < n; i++) d[i] = (uint8_t)(s[i] ^ 0xFF);
 }
 
-/* Y8 direct input rotated into panel-space dst (W x H), applying lut[]. */
+/* Fused Y8 LUT + row dirty-span diff (1 pass instead of 2).
+   Fast-paths pure-white 16-pixel runs (70-85% of e-book pages) in NEON with zero LUT lookups.
+   Writes cur[0..w-1] = lut[src[0..w-1]] and returns 1 if any pixel differs from prev[0..w-1],
+   setting [out_xa, out_xb] inclusive. */
+static int y8_lut_diff_row(const uint8_t *src, uint8_t *dst, const uint8_t *prev, int w, int *out_xa, int *out_xb)
+{
+    int i = 0;
+    int xa = w, xb = -1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x16_t v255 = vdupq_n_u8(255);
+    const uint8x16_t vlw = vdupq_n_u8(lut[255]);
+    for (; i + 16 <= w; i += 16) {
+        uint8x16_t s = vld1q_u8(src + i);
+        uint64x2_t isw = vreinterpretq_u64_u8(vceqq_u8(s, v255));
+        if ((vgetq_lane_u64(isw, 0) & vgetq_lane_u64(isw, 1)) == ~0ULL) {
+            vst1q_u8(dst + i, vlw);
+            uint64x2_t eq64 = vreinterpretq_u64_u8(vceqq_u8(vlw, vld1q_u8(prev + i)));
+            if ((vgetq_lane_u64(eq64, 0) & vgetq_lane_u64(eq64, 1)) != ~0ULL) {
+                for (int k = 0; k < 16; k++) {
+                    if (dst[i + k] != prev[i + k]) {
+                        if (i + k < xa) xa = i + k;
+                        xb = i + k;
+                    }
+                }
+            }
+            continue;
+        }
+        uint8_t tmp[16];
+        for (int k = 0; k < 16; k++) tmp[k] = lut[src[i + k]];
+        uint8x16_t v = vld1q_u8(tmp);
+        vst1q_u8(dst + i, v);
+        uint64x2_t eq64 = vreinterpretq_u64_u8(vceqq_u8(v, vld1q_u8(prev + i)));
+        if ((vgetq_lane_u64(eq64, 0) & vgetq_lane_u64(eq64, 1)) != ~0ULL) {
+            for (int k = 0; k < 16; k++) {
+                if (tmp[k] != prev[i + k]) {
+                    if (i + k < xa) xa = i + k;
+                    xb = i + k;
+                }
+            }
+        }
+    }
+#endif
+    for (; i < w; i++) {
+        uint8_t v = lut[src[i]];
+        dst[i] = v;
+        if (v != prev[i]) {
+            if (i < xa) xa = i;
+            xb = i;
+        }
+    }
+    if (xb >= xa) {
+        *out_xa = xa;
+        *out_xb = xb;
+        return 1;
+    }
+    return 0;
+}
+
+/* Y8 direct input rotated into panel-space dst (W x H), applying lut[].
+   Uses ARM NEON 8x8 tile transpose (vtrn_u8/u16/u32) for 90/270 landscape mode
+   so stores to panel-space dst are contiguous 8-byte NEON stores. */
 static void y8_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8_t *dst)
 {
     const int stride = LW;
@@ -900,6 +976,83 @@ static void y8_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8_t
         }
         return;
     }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int j0 = 0;
+    for (; j0 + 8 <= h; j0 += 8) {
+        int i0 = 0;
+        for (; i0 + 8 <= w; i0 += 8) {
+            uint8_t blk[8][8];
+            if (g_rot == 90) {
+                /* dst[(x+i)*W + (VW-1-(y+j))] -> row r of tile is src row (y+j0+7-r) */
+                for (int r = 0; r < 8; r++) {
+                    const uint8_t *sr = src + (size_t)(y + j0 + 7 - r) * stride + (x + i0);
+                    if (lut_is_id) memcpy(blk[r], sr, 8);
+                    else for (int c = 0; c < 8; c++) blk[r][c] = lut[sr[c]];
+                }
+            } else {
+                /* g_rot == 270: dst[(H-1-(x+i))*W + (y+j)] -> row r is src row (y+j0+r), reversed in i */
+                for (int r = 0; r < 8; r++) {
+                    const uint8_t *sr = src + (size_t)(y + j0 + r) * stride + (x + i0);
+                    if (lut_is_id) {
+                        for (int c = 0; c < 8; c++) blk[r][c] = sr[7 - c];
+                    } else {
+                        for (int c = 0; c < 8; c++) blk[r][c] = lut[sr[7 - c]];
+                    }
+                }
+            }
+            /* Standard 8x8 byte matrix transpose in NEON registers */
+            uint8x8_t r0 = vld1_u8(blk[0]), r1 = vld1_u8(blk[1]);
+            uint8x8_t r2 = vld1_u8(blk[2]), r3 = vld1_u8(blk[3]);
+            uint8x8_t r4 = vld1_u8(blk[4]), r5 = vld1_u8(blk[5]);
+            uint8x8_t r6 = vld1_u8(blk[6]), r7 = vld1_u8(blk[7]);
+            uint8x8x2_t a0 = vtrn_u8(r0, r1), a1 = vtrn_u8(r2, r3);
+            uint8x8x2_t a2 = vtrn_u8(r4, r5), a3 = vtrn_u8(r6, r7);
+            uint16x4x2_t b0 = vtrn_u16(vreinterpret_u16_u8(a0.val[0]), vreinterpret_u16_u8(a1.val[0]));
+            uint16x4x2_t b1 = vtrn_u16(vreinterpret_u16_u8(a0.val[1]), vreinterpret_u16_u8(a1.val[1]));
+            uint16x4x2_t b2 = vtrn_u16(vreinterpret_u16_u8(a2.val[0]), vreinterpret_u16_u8(a3.val[0]));
+            uint16x4x2_t b3 = vtrn_u16(vreinterpret_u16_u8(a2.val[1]), vreinterpret_u16_u8(a3.val[1]));
+            uint32x2x2_t c0 = vtrn_u32(vreinterpret_u32_u16(b0.val[0]), vreinterpret_u32_u16(b2.val[0]));
+            uint32x2x2_t c1 = vtrn_u32(vreinterpret_u32_u16(b1.val[0]), vreinterpret_u32_u16(b3.val[0]));
+            uint32x2x2_t c2 = vtrn_u32(vreinterpret_u32_u16(b0.val[1]), vreinterpret_u32_u16(b2.val[1]));
+            uint32x2x2_t c3 = vtrn_u32(vreinterpret_u32_u16(b1.val[1]), vreinterpret_u32_u16(b3.val[1]));
+            uint8x8_t out[8] = {
+                vreinterpret_u8_u32(c0.val[0]), vreinterpret_u8_u32(c1.val[0]),
+                vreinterpret_u8_u32(c2.val[0]), vreinterpret_u8_u32(c3.val[0]),
+                vreinterpret_u8_u32(c0.val[1]), vreinterpret_u8_u32(c1.val[1]),
+                vreinterpret_u8_u32(c2.val[1]), vreinterpret_u8_u32(c3.val[1]),
+            };
+            if (g_rot == 90) {
+                int dst_col = VW - 8 - (y + j0);
+                for (int r = 0; r < 8; r++) {
+                    vst1_u8(dst + (size_t)(x + i0 + r) * W + dst_col, out[r]);
+                }
+            } else {
+                int dst_col = y + j0;
+                for (int r = 0; r < 8; r++) {
+                    vst1_u8(dst + (size_t)(H - 8 - (x + i0) + r) * W + dst_col, out[r]);
+                }
+            }
+        }
+        /* Right-edge remainder columns for this 8-row strip */
+        for (int i = i0; i < w; i++) {
+            int lx = x + i;
+            for (int j = j0; j < j0 + 8; j++) {
+                int ly = y + j;
+                size_t o = g_rot == 90 ? (size_t)lx * W + (VW - 1 - ly) : (size_t)(H - 1 - lx) * W + ly;
+                dst[o] = lut[src[(size_t)ly * stride + lx]];
+            }
+        }
+    }
+    /* Bottom-edge remainder rows */
+    for (int i = 0; i < w; i++) {
+        int lx = x + i;
+        for (int j = j0; j < h; j++) {
+            int ly = y + j;
+            size_t o = g_rot == 90 ? (size_t)lx * W + (VW - 1 - ly) : (size_t)(H - 1 - lx) * W + ly;
+            dst[o] = lut[src[(size_t)ly * stride + lx]];
+        }
+    }
+#else
     for (int j0 = 0; j0 < h; j0 += 16) {
         int j1 = j0 + 16 < h ? j0 + 16 : h;
         for (int i = 0; i < w; i++) {
@@ -911,6 +1064,7 @@ static void y8_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8_t
             }
         }
     }
+#endif
 }
 
 /* Row dirty-span diff for Y8 grayscale: returns 1 if any pixel differs and writes [xa, xb] inclusive. */
@@ -1208,7 +1362,14 @@ static void lightf_color_sync(uint8_t *rgba, const uint8_t *y8, int w, int y0, i
    The main loop uses it for PACE and CLEAN, and the log gets "panel done" lines while <ctl>/timing exists - without
    blocking the main loop (the old timing code waited after every region, which made several regions look serial). */
 #define MAXBUSY 32
-struct busy { uint32_t marker; int x0, y0, x1, y1; long long t0; int done, anim; };
+struct busy { uint32_t marker; int x0, y0, x1, y1; long long t0; int done, anim, wfm_cls; };
+enum adapt_state { AS_IDLE = 0, AS_READING = 1, AS_MOTION = 2, AS_CLEANUP = 3, AS_FLASH = 4 };
+static int g_adaptive = 0;                 /* ADAPTIVE <0|1> / --adaptive <0|1> */
+static int g_adapt_state = AS_IDLE;
+static int g_scroll_vel = 0;               /* VEL <px/s> normalized to 1272px width; 0 on SCROLL 0 */
+static int ema_du_ms = 180, ema_du4_ms = 270, ema_gray_ms = 400;
+static long long adapt_last_motion_ms = 0;
+static unsigned long n_adapt_skip = 0, n_adapt_fastpage = 0;
 static struct busy busyq[MAXBUSY];
 static int nbusy = 0;
 static pthread_mutex_t busy_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1247,6 +1408,14 @@ static void *waiter_main(void *arg)
         for (i = 0; i < nbusy; i++)
             if (busyq[i].marker == m && !busyq[i].done) {
                 busyq[i].done = 1;
+                if (wr >= 0) {
+                    long long dt = t - busyq[i].t0;
+                    if (dt >= 40 && dt <= 2000) {
+                        if (busyq[i].wfm_cls == 0) ema_du_ms = (ema_du_ms * 3 + (int)dt) / 4;
+                        else if (busyq[i].wfm_cls == 1) ema_du4_ms = (ema_du4_ms * 3 + (int)dt) / 4;
+                        else ema_gray_ms = (ema_gray_ms * 3 + (int)dt) / 4;
+                    }
+                }
                 if (timing_flag && access(timing_flag, F_OK) == 0)
                     fprintf(stderr, "[%lld] epd: panel done after %lld ms (wait rc=%d) %dx%d+%d+%d\n", t, t - busyq[i].t0, wr,
                             busyq[i].x1 - busyq[i].x0, busyq[i].y1 - busyq[i].y0, busyq[i].x0, busyq[i].y0);
@@ -1257,7 +1426,7 @@ static void *waiter_main(void *arg)
     return NULL;
 }
 
-static void busy_add(int x, int y, int w, int h, long long t0, int anim)
+static void busy_add(int x, int y, int w, int h, long long t0, int anim, int wfm_cls)
 {
     if (!waiter_on) return;
     uint32_t m = last_marker();
@@ -1270,7 +1439,7 @@ static void busy_add(int x, int y, int w, int h, long long t0, int anim)
     nbusy = k;
     if (nbusy == MAXBUSY) { memmove(busyq, busyq + 1, sizeof(busyq[0]) * (MAXBUSY - 1)); nbusy--; }
     struct busy *b = &busyq[nbusy++];
-    b->marker = m; b->x0 = x; b->y0 = y; b->x1 = x + w; b->y1 = y + h; b->t0 = t0; b->done = 0; b->anim = anim;
+    b->marker = m; b->x0 = x; b->y0 = y; b->x1 = x + w; b->y1 = y + h; b->t0 = t0; b->done = 0; b->anim = anim; b->wfm_cls = wfm_cls;
     pthread_cond_signal(&busy_cv);
     pthread_mutex_unlock(&busy_mu);
 }
@@ -1301,6 +1470,58 @@ static int busy_any(long long now)
     for (int i = 0; i < nbusy; i++) if (!busyq[i].done && now - busyq[i].t0 < 3000) n++;
     pthread_mutex_unlock(&busy_mu);
     return n;
+}
+static int adapt_budget_ms(void)
+{
+    int base;
+    pthread_mutex_lock(&busy_mu);
+    base = ema_du_ms;
+    pthread_mutex_unlock(&busy_mu);
+    if (base < 60) base = 60;
+    if (base > 800) base = 800;
+    if (g_scroll_vel >= 1200) { int v = base * 25 / 10; return v < 320 ? 320 : v; }
+    if (g_scroll_vel >= 800) return base * 15 / 10;
+    if (g_scroll_vel >= 300) return base * 12 / 10;
+    return base;
+}
+#define MAX_SIG_H 2560
+static uint64_t rgba_sig[MAX_SIG_H * 2];
+static inline void rgba_row_hash128(const uint8_t *p, int nbytes, uint64_t *o0, uint64_t *o1)
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    uint64x2_t acc = vdupq_n_u64(0x9e3779b97f4a7c15ULL);
+    uint64x2_t mul = vdupq_n_u64(0x2545f4914f6cdd1dULL);
+    int i = 0;
+    for (; i + 16 <= nbytes; i += 16) {
+        uint64x2_t v = vreinterpretq_u64_u8(vld1q_u8(p + i));
+        acc = veorq_u64(vaddq_u64(acc, v), vshlq_n_u64(acc, 7));
+        acc = vaddq_u64(acc, vshrq_n_u64(v, 3));
+        acc = veorq_u64(acc, mul);
+    }
+    uint64_t h0 = vgetq_lane_u64(acc, 0), h1 = vgetq_lane_u64(acc, 1);
+    for (; i < nbytes; i++) { h0 = (h0 ^ p[i]) * 1099511628211ULL; }
+    *o0 = h0; *o1 = h1;
+#else
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL, h1 = 0x2545f4914f6cdd1dULL;
+    int i = 0;
+    for (; i + 16 <= nbytes; i += 16) {
+        uint64_t a, b;
+        memcpy(&a, p + i, 8);
+        memcpy(&b, p + i + 8, 8);
+        h0 = (h0 ^ a) * 0x100000001b3ULL + b;
+        h1 = (h1 ^ b) * 0x100000001b3ULL + (a >> 7);
+    }
+    for (; i < nbytes; i++) h0 = (h0 ^ p[i]) * 0x100000001b3ULL;
+    *o0 = h0; *o1 = h1;
+#endif
+}
+static inline int wfm_to_cls(int wfm)
+{
+    if (wfm == WFM_DU || wfm == WFM_A2) return 0;
+#ifdef WFM_DU4
+    if (wfm == WFM_DU4) return 1;
+#endif
+    return 2;
 }
 
 enum { M_AUTO, M_FULL, M_DU, M_GC16, M_REAGL, M_CLEAN, M_QPASS };
@@ -1333,7 +1554,8 @@ static void set_wfm(FBInkConfig *c, int mode, WFM_MODE_INDEX_T auto_wfm)
        picture changed nothing: the edges DU drew in black / white stayed that way (hwtcon_pipeline_config.c:1031 / mxc_epdc
        alike). GL16 does not drive white -> white, so FULL does not flash; it takes as long as PARTIAL (205 ms on PW6). */
     case M_CLEAN: c->wfm_mode = use_color_wfm ? WFM_GLRC16 : WFM_GL16; c->is_flashing = true; break;
-    case M_QPASS: c->wfm_mode = use_color_wfm ? WFM_GLRC16 : (no_reagl ? WFM_GL16 : WFM_REAGL); c->is_flashing = true; break;   /* FULL: every pixel */
+    /* M_QPASS refreshes photos/manga/covers: use true 16-level smooth grayscale WFM_GL16 (not text-only WFM_REAGL) */
+    case M_QPASS: c->wfm_mode = use_color_wfm ? WFM_GLRC16 : WFM_GL16; c->is_flashing = true; break;   /* FULL: every pixel */
     default:      c->wfm_mode = auto_wfm; break;
     }
     if (c->wfm_mode == WFM_REAGL && no_reagl) c->wfm_mode = WFM_GL16;
@@ -1364,7 +1586,13 @@ static int img_box(const uint8_t *buf, int w, int h, int *bx0, int *by0, int *bx
    into dots; a plain cut to 16 levels (or DU's own black / white) gives a clean edge. So an update keeps the dithering
    only when it holds a picture (img_box: a block of 32x32 tiles that are mostly mid-gray). Colour panels keep their own
    handling. */
-static unsigned long n_text_nodither = 0;
+static unsigned long n_text_nodither = 0, n_tile_dither = 0;
+static const uint8_t bayer4[4][4] = {
+    {  0,  8,  2, 10 },
+    { 12,  4, 14,  6 },
+    {  3, 11,  1,  9 },
+    { 15,  7, 13,  5 }
+};
 static void text_no_dither(FBInkConfig *c, const uint8_t *buf, int w, int h)
 {
     if (color_active()) { c->dithering_mode = HWD_PASSTHROUGH; return; }
@@ -1414,7 +1642,8 @@ static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
     }
 
     FBInkConfig c = cfg;
-    c.dithering_mode = g_no_hwdither ? HWD_PASSTHROUGH : dither;
+    /* On M_QPASS (16-level image quality pass), disable harsh hardware ordered dithering so smooth photo gradients never posterize */
+    c.dithering_mode = (g_no_hwdither || (mode == M_QPASS && !use_color)) ? HWD_PASSTHROUGH : dither;
     c.ignore_alpha = !use_color;
     c.no_refresh = false;
     c.is_flashing = false;
@@ -1441,7 +1670,7 @@ static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
 push_done:;
     fprintf(stderr, "epd: %dx%d+%d+%d mode=%d wfm=%d full=%d anim=%d -> %d (%lld ms)\n", w, h, x, y, mode, c.wfm_mode, c.is_flashing, anim, rc, now_ms() - t0);
     if (rc >= 0) {
-        busy_add(x, y, w, h, t0, c.is_animated);
+        busy_add(x, y, w, h, t0, c.is_animated, wfm_to_cls(c.wfm_mode));
     }
     free(buf);
     free(rbuf);
@@ -1695,14 +1924,41 @@ static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, in
 static long long qp_at(void) { long long d = qp_last + qpass_ms; return d > qp_done + QP_GAP_MS ? d : qp_done + QP_GAP_MS; }
 
 /* returns: 0=refreshed, 1=skipped (panel untouched), <0=error */
+/* Fast chroma detector for Kaleido 3 / Colorsoft (BOOX-style auto B&W fast path):
+   samples every 8th pixel; returns 1 if >= 0.4% of sampled pixels have real chroma (max-min >= 24).
+   Pure B&W text pages (e.g. WeRead) skip slow WFM_GLRC16 and flip at full B&W REAGL speed. */
+static int region_has_chroma(const uint8_t *rgba, int stride_px, int w, int h)
+{
+    if (!rgba || w <= 0 || h <= 0) return 0;
+    long n = 0, ch = 0;
+    for (int j = 0; j < h; j += 8) {
+        const uint8_t *row = rgba + (size_t)j * stride_px * 4;
+        for (int i = (j & 7); i < w; i += 8) {
+            const uint8_t *p = row + (size_t)i * 4;
+            int r = p[0], g = p[1], b = p[2];
+            int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            n++;
+            if (mx - mn >= 24) ch++;
+        }
+    }
+    return n > 0 && ch * 250 >= n;
+}
+
 static int push_y8(const uint8_t *buf, const uint8_t *rgba_buf, int x, int y, int w, int h, int mode)
 {
     int use_color = rgba_buf != NULL;
+    int bw_fast_cfa = 0;
+    if (use_color && mode != M_FULL && !region_has_chroma(rgba_buf, w, w, h)) {
+        use_color = 0;
+        bw_fast_cfa = 1;
+    }
     /* inverted (see set_wfm): the clean-up / quality pass exist to re-drive what is already there with 16 grays, which only
        a FULL update does - and FULL flashes an inverted (black) page. Skip them; the picture is already on the panel. */
     if ((g_invert || g_dark_frame) && !use_color && !g_color_bpp32 && (mode == M_CLEAN || mode == M_QPASS)) return 1;
     FBInkConfig c = cfg;
-    c.dithering_mode = g_no_hwdither ? HWD_PASSTHROUGH : dither;
+    /* On M_QPASS (16-level image quality pass), disable harsh hardware ordered dithering so smooth photo gradients never posterize */
+    c.dithering_mode = (g_no_hwdither || (mode == M_QPASS && !use_color)) ? HWD_PASSTHROUGH : dither;
     c.ignore_alpha = !(use_color || g_color_bpp32);
     c.no_refresh = false;
     c.is_flashing = false;
@@ -1710,14 +1966,21 @@ static int push_y8(const uint8_t *buf, const uint8_t *rgba_buf, int x, int y, in
        uses the fast one, otherwise a tap that touches the header and the list queues several slow refreshes */
     int large = frame_big || (long)w * h > (long)W * H * 85 / 100;
     int flash = mode == M_FULL;
-    WFM_MODE_INDEX_T aw = ui_mode == 1 ? WFM_GL16 : ui_mode == 2 ? WFM_DU : ui_mode == 3 ? WFM_AUTO : (large ? WFM_REAGL : WFM_DU);
-    if (g_scroll && scroll_a2 && mode == M_AUTO && !g_color) aw = WFM_A2;      /* touch scroll, A2 locked for the drag */
-    else if ((g_burst || g_scroll) && mode == M_AUTO && ui_mode != 2) aw = WFM_DU;   /* burst / touch scroll: DU now, 16-gray pass later */
+    WFM_MODE_INDEX_T aw = ui_mode == 1 ? WFM_GL16 : ui_mode == 2 ? WFM_DU : ui_mode == 3 ? WFM_AUTO : (large ? WFM_REAGL : frame_sheet ? WFM_GL16 : WFM_DU);
+    if ((g_scroll || g_stylus_active) && scroll_a2 && mode == M_AUTO && !g_color) aw = WFM_A2;      /* touch scroll / stylus ink: A2 locked */
+    else if ((g_burst || g_scroll || g_stylus_active) && mode == M_AUTO && ui_mode != 2) aw = WFM_DU;   /* burst / scroll / stylus: DU now, 16-gray pass later */
     else if (img_gray_pct > 0 && mode == M_AUTO && ui_mode == 0 && aw == WFM_DU && w >= 48 && h >= 48 && !g_cleaning &&
              gray_share(buf, w, h) >= img_gray_pct) aw = WFM_GL16;         /* a picture: 16 grays instead of a 1-bit dot pattern */
-    if (color_active() && aw == WFM_DU && mode == M_AUTO && !g_scroll && ui_mode != 2) aw = WFM_GLRC16;
-    set_wfm(&c, mode, aw);
-    if (color_active()) c.dithering_mode = HWD_PASSTHROUGH;
+    if (use_color && aw == WFM_DU && mode == M_AUTO && !g_scroll && ui_mode != 2) aw = WFM_GLRC16;
+    if (bw_fast_cfa) {
+        int saved_cfa = g_cfa;
+        g_cfa = 1;
+        set_wfm(&c, mode, aw);
+        g_cfa = saved_cfa;
+    } else {
+        set_wfm(&c, mode, aw);
+    }
+    if (use_color) c.dithering_mode = HWD_PASSTHROUGH;
     /* Compute img_box() once and reuse for both text_no_dither and qp_note */
     int ib_done = 0, ib_nt = 0, ib_x0 = 0, ib_y0 = 0, ib_x1 = 0, ib_y1 = 0;
     if (c.dithering_mode != HWD_PASSTHROUGH) {
@@ -1730,13 +1993,13 @@ static int push_y8(const uint8_t *buf, const uint8_t *rgba_buf, int x, int y, in
             n_text_nodither++;
         }
     }
-    int anim = (g_cleaning || g_scroll || g_noanim) ? 0 : maybe_animate(&c, w, h, flash);      /* the clean-up pass / a scroll is never animated */
+    int anim = (g_cleaning || g_scroll || g_noanim || g_stylus_active) ? 0 : maybe_animate(&c, w, h, flash);      /* the clean-up pass / a scroll / stylus ink is never animated */
     long long t0 = now_ms();
-    int color_du_skip = color_active() && c.wfm_mode == WFM_DU;
+    int color_du_skip = (color_active() && c.wfm_mode == WFM_DU) || bw_fast_cfa;
     if (g_cfa || g_rawmtk || color_du_skip) c.no_refresh = true;
     static uint8_t *mono_buf = NULL;
     static size_t mono_cap = 0;
-    uint8_t *mono = NULL;     /* MONO: a DU refresh as clean two-tone (reuses persistent buffer to avoid per-frame mmap/page-faults) */
+    uint8_t *mono = NULL;     /* MONO or adaptive text/image tile buffer (persistent to avoid per-frame mmap/page-faults) */
     if (mono_level > 0 && (c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && !g_cleaning && !g_color) {
         size_t need = (size_t)w * h;
         if (need > mono_cap) {
@@ -1745,8 +2008,55 @@ static int push_y8(const uint8_t *buf, const uint8_t *rgba_buf, int x, int y, in
         }
         if (mono_buf && mono_cap >= need) {
             mono = mono_buf;
-            for (size_t i = 0; i < need; i++) mono[i] = buf[i] >= mono_level ? 255 : 0;
+            size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            const uint8x16_t vthr = vdupq_n_u8((uint8_t)mono_level);
+            for (; i + 16 <= need; i += 16)
+                vst1q_u8(mono + i, vcgeq_u8(vld1q_u8(buf + i), vthr));
+#endif
+            for (; i < need; i++) mono[i] = buf[i] >= mono_level ? 255 : 0;
+            /* Adaptive text-vs-image: preserve image/manga tonal detail via 4x4 Bayer ordered dithering inside img_box */
+            if (!ib_done && w >= QP_TILE * 2 && h >= QP_TILE * 2) {
+                ib_nt = img_box(buf, w, h, &ib_x0, &ib_y0, &ib_x1, &ib_y1);
+                ib_done = 1;
+            }
+            if (ib_nt > 0) {
+                for (int py = ib_y0; py < ib_y1; py++) {
+                    const uint8_t *br = bayer4[(y + py) & 3];
+                    const uint8_t *sr = buf + (size_t)py * w;
+                    uint8_t *dr = mono + (size_t)py * w;
+                    for (int px = ib_x0; px < ib_x1; px++) {
+                        uint8_t thr = (uint8_t)(br[(x + px) & 3] * 16 + 8);
+                        dr[px] = sr[px] > thr ? 255 : 0;
+                    }
+                }
+                n_tile_dither++;
+            }
             c.dithering_mode = HWD_PASSTHROUGH;
+        }
+    } else if (!use_color && !g_cleaning && c.dithering_mode != HWD_PASSTHROUGH && ib_nt > 0 &&
+               (long)(ib_x1 - ib_x0) * (ib_y1 - ib_y0) * 10 < (long)w * h * 6) {
+        /* Mixed text + image page: keep hardware dithering OFF so text stays razor-sharp (zero edge dots),
+           and apply 4-bit 4x4 Bayer ordered dithering strictly inside the image bounding box. */
+        size_t need = (size_t)w * h;
+        if (need > mono_cap) {
+            uint8_t *nb = realloc(mono_buf, need);
+            if (nb) { mono_buf = nb; mono_cap = need; }
+        }
+        if (mono_buf && mono_cap >= need) {
+            mono = mono_buf;
+            memcpy(mono, buf, need);
+            for (int py = ib_y0; py < ib_y1; py++) {
+                const uint8_t *br = bayer4[(y + py) & 3];
+                const uint8_t *sr = buf + (size_t)py * w;
+                uint8_t *dr = mono + (size_t)py * w;
+                for (int px = ib_x0; px < ib_x1; px++) {
+                    int v = (int)sr[px] + (int)br[(x + px) & 3] - 8;
+                    dr[px] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+                }
+            }
+            c.dithering_mode = HWD_PASSTHROUGH;
+            n_tile_dither++;
         }
     }
     const uint8_t *gray_src = mono ? mono : buf;
@@ -1809,7 +2119,7 @@ after_draw:;
                on monochrome/SKIP_CFA MTK panels ignore in-flight swipes (b->anim) because hwtcon_v2 serializes GL16 cleanly behind them */
             pic_coll = ib_nt > 0 ? (busy_overlap_ex(x + ib_x0, y + ib_y0, x + ib_x1, y + ib_y1, t0, g_is_mtk && !is_color_cfa) > 0) : 0;
         }
-        busy_add(x, y, w, h, t0, c.is_animated);
+        busy_add(x, y, w, h, t0, c.is_animated, wfm_to_cls(c.wfm_mode));
         if (color_du_skip) g_cfa = saved_cfa;
         {   /* quality pass bookkeeping: REAGL / GLRC16 / GC16 / GCC16 FULL, GL16 FULL (i.MX REAGL stand-in), and unobstructed
                monochrome/SKIP_CFA MTK hardware swipes (GLR16 + P2SW, overriding DU/AUTO unless mono-thresholded) are full quality.
@@ -1992,6 +2302,8 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     }
     int y8_zerocopy = is_y8 && !g_rot && prev_valid && !force_full && !fr_valid && !bg_dirty && !newwin_until &&
                       ((fast_scroll && !g_invert) || (!fast_scroll && lut_is_id && (!lf_on || g_dark_frame)));
+    int y8_fused_lut = is_y8 && !g_rot && !fast_scroll && !y8_zerocopy && (!lf_on || g_dark_frame) &&
+                       prev_valid && !force_full;
     if (is_y8) {
         if (g_rot) {
             if (ly1 > ly0) {
@@ -2004,7 +2316,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             } else if (fast_scroll) {
                 y8_fast_scroll_rows(fby8map, W, py0, py1, cur_y8);
                 scroll_raw_y8 = 1;
-            } else {
+            } else if (!y8_fused_lut) {
                 y8_apply_lut_rows(fby8map, W, py0, py1, cur_y8);
                 lightf_pass(cur_y8, W, W, H, py0, py1);
             }
@@ -2029,10 +2341,21 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             lightf_pass(cur_y8, W, W, H, py0, py1);
             lightf_color_sync(cur_rgba, cur_y8, W, py0, py1);
         } else {
-            rgba_to_y8_opaque(page_base(shm, page), W * 4, 0, py0, W, py1 - py0, cur_y8 + (size_t)py0 * W);
-            lightf_pass(cur_y8, W, W, H, py0, py1);
+            int use_sig = g_adaptive && prev_valid && !force_full && !lf_on && H <= MAX_SIG_H;
+            if (!use_sig) {
+                rgba_to_y8_opaque(page_base(shm, page), W * 4, 0, py0, W, py1 - py0, cur_y8 + (size_t)py0 * W);
+                lightf_pass(cur_y8, W, W, H, py0, py1);
+                if (g_adaptive && !lf_on && H <= MAX_SIG_H && py0 == 0 && py1 == H) {
+                    const uint8_t *sb = page_base(shm, page);
+                    for (int y = 0; y < H; y++) rgba_row_hash128(sb + (size_t)y * W * 4, W * 4, &rgba_sig[y * 2], &rgba_sig[y * 2 + 1]);
+                    rgba_sig_valid = 1;
+                } else {
+                    rgba_sig_valid = 0;
+                }
+            }
         }
     }
+    if (fast_scroll || is_y8 || g_rot || use_color) rgba_sig_valid = 0;
     if (!prev_valid || force_full) {
         if (mode == M_FULL) flip_count = 0;
         /* a forced whole-screen redraw (REDRAW, SET with a new contrast / invert, rotation, swipe recovery, the first frame)
@@ -2048,8 +2371,17 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     int cy0[MAXCL + 1], cy1[MAXCL + 1], cx0[MAXCL + 1], cx1[MAXCL + 1], nc = 0;
     int sy0[MAXCL + 1], sy1[MAXCL + 1], sx0[MAXCL + 1], sx1[MAXCL + 1], ns = 0;   /* the same, rows with visible changes only */
     struct timespec td0, td1;
-    clock_gettime(CLOCK_MONOTONIC, &td0);
+    if (g_tlog) clock_gettime(CLOCK_MONOTONIC, &td0);
+    int fused_rgba = g_adaptive && prev_valid && !force_full && !use_color && !g_rot && !is_y8 && !fast_scroll && !lf_on && H <= MAX_SIG_H;
+    const uint8_t *fused_src = fused_rgba ? page_base(shm, page) : NULL;
     for (int y = py0; y < py1; y++) {
+        if (fused_rgba) {
+            uint64_t h0, h1;
+            rgba_row_hash128(fused_src + (size_t)y * W * 4, W * 4, &h0, &h1);
+            if (rgba_sig_valid && rgba_sig[y * 2] == h0 && rgba_sig[y * 2 + 1] == h1) continue;
+            rgba_sig[y * 2] = h0; rgba_sig[y * 2 + 1] = h1;
+            rgba_to_y8_opaque(fused_src, W * 4, 0, y, W, 1, cur_y8 + (size_t)y * W);
+        }
         const uint8_t *a = y8_zerocopy ? (fby8map + (size_t)y * W) : (cur_y8 + (size_t)y * W);
         const uint8_t *b = prev_y8 + (size_t)y * W;
         int xa = 0, xb = W - 1;
@@ -2057,6 +2389,8 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             const uint32_t *a4 = (const uint32_t *)(cur_rgba + (size_t)y * W * 4);
             const uint32_t *b4 = (const uint32_t *)(prev_rgba + (size_t)y * W * 4);
             if (!diff_row_rgba(a4, b4, W, &xa, &xb)) continue;
+        } else if (y8_fused_lut) {
+            if (!y8_lut_diff_row(fby8map + (size_t)y * W, cur_y8 + (size_t)y * W, b, W, &xa, &xb)) continue;
         } else {
             if (!diff_row_y8(a, b, W, &xa, &xb)) continue;
         }
@@ -2085,7 +2419,8 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             if (xb + 1 > cx1[nc - 1]) cx1[nc - 1] = xb + 1;
         }
     }
-    clock_gettime(CLOCK_MONOTONIC, &td1);
+    if (fused_rgba && !rgba_sig_valid && py0 == 0 && py1 == H) rgba_sig_valid = 1;
+    if (g_tlog) clock_gettime(CLOCK_MONOTONIC, &td1);
     if (fr_valid) {           /* H rectangle: refreshed with the frame, whether its pixels changed or not */
         int x0 = fr_x0 < 0 ? 0 : fr_x0, y0 = fr_y0 < 0 ? 0 : fr_y0, x1 = fr_x1 > W ? W : fr_x1, y1 = fr_y1 > H ? H : fr_y1;
         if (x1 > x0 && y1 > y0) {
@@ -2167,6 +2502,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     }
     long long t_now = now_ms();
     int is_big = flip_total * 100 >= (long)W * H * page_pct;
+    int is_page = page_like(vbx0, vby0, vbx1, vby1, vrows);
     static int big_streak = 0;
     if (is_big && mode == M_AUTO && !g_scroll) {
         if (t_now - last_big_ms < flip_gap_ms) big_streak++;
@@ -2174,17 +2510,20 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     } else if (mode == M_FULL || g_scroll) {
         big_streak = 0;
     }
-    int burst_now = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && is_big && t_now - last_big_ms < flip_gap_ms && big_streak >= 2;
+    int burst_now = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && is_big && t_now - last_big_ms < flip_gap_ms && big_streak >= (is_page ? 2 : 1);
     int fast_page = !g_scroll && !burst_now && mode == M_AUTO && turn_quiet_ms == 0 &&
                     (t_now - last_input_ms < 800) && page_like(vbx0, vby0, vbx1, vby1, vrows);
-    if (!fast_page && (pace || ((g_scroll || burst_now) && waiter_on)) && may_pace && mode != M_FULL) {
+    int adapt_fp = g_adaptive && mode == M_AUTO && !g_scroll && (t_now - last_input_ms < 800) && is_big;
+    int adapt_tap = g_adaptive && mode == M_AUTO && !g_scroll && (t_now - last_input_ms < 400);
+    if (adapt_fp) { n_adapt_fastpage++; g_adapt_state = AS_READING; }
+    if (!fast_page && !adapt_fp && (pace || ((g_scroll || burst_now) && waiter_on)) && may_pace && mode != M_FULL) {
         long ov = 0;
         for (int i = 0; i < nc; i++) ov += busy_overlap(cx0[i], cy0[i], cx1[i], cy1[i], t_now);
         if (ov * 2 >= total) return 2;
     }
     /* a small change: let the caller wait a moment for the frame that usually follows (prev_y8 is untouched, so the next
        call diffs against what is really on the panel) */
-    if (!fast_page && may_hold && hold_ms > 0 && mode == M_AUTO && !g_scroll && total < (long)W * H * hold_pct / 100) return 1;
+    if (!fast_page && !adapt_fp && !adapt_tap && may_hold && hold_ms > 0 && mode == M_AUTO && !g_scroll && total < (long)W * H * hold_pct / 100) return 1;
     /* 整页变化：交给 MTK 控制器做硬件滑动动画（和 Kindle 原生翻页同一套 P2SW/REAGL），
        而不是拆成几块硬刷。SWIPE 命令可以强制下一次整页变化动画。 */
     if (once_dir >= 0 && t_now > once_until) { once_dir = -1; anim_next = 0; }
@@ -2238,8 +2577,8 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         }
         anim_bbox_area = (long)(abx1 - abx0) * (aby1 - aby0);
     }
-    if ((g_is_mtk || anim_mode > 0) && mode != M_FULL && !g_scroll &&
-        ((g_is_mtk && anim_next) || (anim_mode && flip_count_on && t_now >= noflip_until &&
+    if ((g_is_mtk || anim_mode > 0) && !(g_is_mtk && (g_invert || g_dark_frame)) && mode != M_FULL && !g_scroll &&
+        ((g_is_mtk && anim_next && once_dir >= 0) || (anim_mode > 0 && flip_count_on && t_now >= noflip_until &&
                        page_like(vbx0, vby0, vbx1, vby1, vrows) &&
                        (flip_total > (long)W * H * anim_min_pct / 100 ||
                         (anim_bbox_area > (long)W * H * anim_min_pct / 100 &&
@@ -2254,7 +2593,9 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         int rm = reagl_min;
         if (hint_until && now_ms() < hint_until) { if (hint_pct < rm) rm = hint_pct; }
         else hint_until = 0;
-        frame_big = total * 100 >= (long)W * H * rm;
+        int over_rm = total * 100 >= (long)W * H * rm;
+        frame_big = over_rm && (is_page || total * 100 >= (long)W * H * 85);
+        frame_sheet = over_rm && !frame_big;
         if (rm != reagl_min && g_tlog)
             fprintf(stderr, "[%lld] epd: hint reagl-min %d%% (changed %ld%%)\n", now_ms(), rm, total * 100 / ((long)W * H));
     }
@@ -2266,10 +2607,12 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
        均衡 (when the frame reached the REAGL share) six REAGL refreshes instead of one. So when the visible change of the
        frame is a page turn (page_pct of the screen), its strips go out as one rectangle, and in 灰度最准 / 自动 with REAGL
        (GLR16 FULL: 16 grays, cleans ghosts, does not flash - what the Kindle reader itself sends for a turn). 最快 keeps DU. */
-    /* During scroll, burst, or any page-sized turn (including ui_mode == 2 fastest/A2 mode), always merge multiple
-       dirty text strips into one atomic bounding box so a page turn updates in one clean pass instead of staggered bands. */
+    /* During scroll, burst, half-screen sheet, or any page-sized turn (including ui_mode == 2 fastest/A2 mode), always merge
+       multiple dirty strips into one atomic bounding box. Only genuine full-page turns (is_page) promote to M_REAGL (FULL);
+       non-page half-screen popups/sheets (e.g. WeRead comments bottom sheet) stay non-flashing GL16 PARTIAL so i.MX6SL mxcfb
+       never flashes the bottom half repeatedly. */
     if (mode == M_AUTO && nc > 1 &&
-        (color_active() || g_scroll || g_burst || frame_big || flip_total * 100 >= (long)W * H * page_pct)) {
+        (color_active() || g_scroll || g_burst || frame_big || frame_sheet || flip_total * 100 >= (long)W * H * page_pct)) {
         int n0 = nc;
         for (int i = 1; i < nc; i++) {
             if (cx0[i] < cx0[0]) cx0[0] = cx0[i];
@@ -2278,13 +2621,13 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             if (cy1[i] > cy1[0]) cy1[0] = cy1[i];
         }
         nc = 1;
-        if ((ui_mode == 0 || ui_mode == 1 || ui_mode == 3) && !g_burst && !g_scroll) mode = M_REAGL;
+        if ((ui_mode == 0 || ui_mode == 1 || ui_mode == 3) && !g_burst && !g_scroll && is_page) mode = M_REAGL;
         if (g_tlog)
             fprintf(stderr, "[%lld] epd: %s: %d strips -> one %dx%d refresh%s\n", now_ms(),
-                    (g_scroll || g_burst) ? "scroll merge" : "page turn",
+                    (g_scroll || g_burst) ? "scroll merge" : is_page ? "page turn" : "sheet merge",
                     n0, cx1[0] - cx0[0], cy1[0] - cy0[0],
                     mode == M_REAGL ? " (REAGL)" : "");
-    } else if (mode == M_AUTO && !g_burst && !g_scroll && (ui_mode == 0 || ui_mode == 1 || ui_mode == 3) && nc == 1 && flip_total * 100 >= (long)W * H * page_pct) {
+    } else if (mode == M_AUTO && !g_burst && !g_scroll && (ui_mode == 0 || ui_mode == 1 || ui_mode == 3) && nc == 1 && is_page && flip_total * 100 >= (long)W * H * page_pct) {
         mode = M_REAGL;     /* one region already: still a page turn, same non-flashing waveform */
     }
     if (g_burst) {
@@ -2298,7 +2641,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     const uint8_t *push_src = y8_zerocopy ? fby8map : cur_y8;
     for (int i = 0; i < nc; i++) push_region_src(push_src, cx0[i], cy0[i], cx1[i], cy1[i], mode);
     fr_valid = 0; bg_dirty = 0;
-    frame_big = 0; g_burst = 0; g_scroll = 0;
+    frame_big = 0; frame_sheet = 0; g_burst = 0; g_scroll = 0;
     return 0;
 }
 
@@ -2509,7 +2852,7 @@ static void bg_draw(void)
     fprintf(stderr, "[%lld] epd: badge %dx%d+%d+%d -> %d (%lld ms)\n", t0, w, h, x0, y0, rc, now_ms() - t0);
     if (rc < 0) { if (bg_cfa_tmp) g_cfa = saved_cfa; return; }
     n_sent++;
-    busy_add(x0, y0, w, h, t0, 0);
+    busy_add(x0, y0, w, h, t0, 0, 0);
     if (bg_cfa_tmp) g_cfa = saved_cfa;
     bg_sent = n_sent;
     bg_px0 = x0; bg_py0 = y0; bg_px1 = x1; bg_py1 = y1; bg_drawn = 1;
@@ -2665,6 +3008,201 @@ static void verify_page(const uint8_t *shm)
     free(t);
 }
 
+/* Wacom EMR Direct Ink Overlay (KS3 / KSC): opens the stylus evdev node read-only (no grab, so Android
+   still receives all pressure/tilt/eraser events), coalesces 200-240 Hz EMR segments per poll batch into a single
+   EPDC A2/DU update (OpenInkBridge-style), writes ink into prev_y8 so consecutive segments never notch/erase
+   each other and Android's post-pen-up vector canvas self-heals via normal diff, and scales nib radius by pressure. */
+static int stylus_fd = -1;
+static int st_xmin = 0, st_xmax = 1, st_ymin = 0, st_ymax = 1, st_pmin = 0, st_pmax = 0;
+static int st_raw_x = 0, st_raw_y = 0, st_raw_p = 0, st_down = 0, st_rubber = 0;
+static int st_has_prev = 0, st_moved = 0, st_x0 = 0, st_y0 = 0, st_px = 0, st_py = 0;
+struct st_seg { int x0, y0, x1, y1, r; };
+
+static void stylus_open(void)
+{
+    if (!g_stylus_dev || !g_stylus_dev[0]) return;
+    int fd = open(g_stylus_dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "epd: stylus open %s failed: %s\n", g_stylus_dev, strerror(errno));
+        return;
+    }
+    struct input_absinfo ax, ay, ap;
+    memset(&ax, 0, sizeof(ax));
+    memset(&ay, 0, sizeof(ay));
+    memset(&ap, 0, sizeof(ap));
+    if (ioctl(fd, EVIOCGABS(ABS_X), &ax) < 0 || ioctl(fd, EVIOCGABS(ABS_Y), &ay) < 0 ||
+        ax.maximum <= ax.minimum || ay.maximum <= ay.minimum) {
+        fprintf(stderr, "epd: stylus %s has invalid ABS ranges, disabling direct ink\n", g_stylus_dev);
+        close(fd);
+        return;
+    }
+    st_xmin = ax.minimum; st_xmax = ax.maximum;
+    st_ymin = ay.minimum; st_ymax = ay.maximum;
+    if (ioctl(fd, EVIOCGABS(ABS_PRESSURE), &ap) == 0 && ap.maximum > ap.minimum) {
+        st_pmin = ap.minimum; st_pmax = ap.maximum;
+    }
+    stylus_fd = fd;
+    fprintf(stderr, "epd: stylus direct ink ready on %s (X:%d..%d Y:%d..%d P:%d..%d, ink=%d)\n",
+            g_stylus_dev, st_xmin, st_xmax, st_ymin, st_ymax, st_pmin, st_pmax, g_stylus_ink);
+}
+
+static int stylus_nib_radius(void)
+{
+    if (st_pmax <= st_pmin) return 2;
+    int p = st_raw_p - st_pmin;
+    int span = st_pmax - st_pmin;
+    if (p * 3 < span) return 1;
+    if (p * 3 > span * 2) return 3;
+    return 2;
+}
+
+static void stylus_flush_box(const struct st_seg *segs, int nseg)
+{
+    if (nseg <= 0 || !prev_valid || !prev_y8 || fbfd < 0) return;
+    int bx0 = W, by0 = H, bx1 = 0, by1 = 0;
+    for (int s = 0; s < nseg; s++) {
+        int r = segs[s].r;
+        int sx0 = (segs[s].x0 < segs[s].x1 ? segs[s].x0 : segs[s].x1) - r - 2;
+        int sy0 = (segs[s].y0 < segs[s].y1 ? segs[s].y0 : segs[s].y1) - r - 2;
+        int sx1 = (segs[s].x0 > segs[s].x1 ? segs[s].x0 : segs[s].x1) + r + 3;
+        int sy1 = (segs[s].y0 > segs[s].y1 ? segs[s].y0 : segs[s].y1) + r + 3;
+        if (sx0 < bx0) bx0 = sx0;
+        if (sy0 < by0) by0 = sy0;
+        if (sx1 > bx1) bx1 = sx1;
+        if (sy1 > by1) by1 = sy1;
+    }
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > W) bx1 = W;
+    if (by1 > H) by1 = H;
+    int bw = bx1 - bx0, bh = by1 - by0;
+    if (bw <= 0 || bh <= 0) return;
+    if (bw > 384 || bh > 384) {
+        if (nseg > 1) {
+            int mid = nseg / 2;
+            stylus_flush_box(segs, mid);
+            stylus_flush_box(segs + mid, nseg - mid);
+        }
+        return;
+    }
+
+    uint8_t ink = g_invert ? 255 : 0;
+    for (int s = 0; s < nseg; s++) {
+        int x0 = segs[s].x0, y0 = segs[s].y0, x1 = segs[s].x1, y1 = segs[s].y1, r = segs[s].r;
+        int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        int err = dx + dy, cx = x0, cy = y0;
+        for (;;) {
+            for (int oy = -r; oy <= r; oy++) {
+                int py = cy + oy;
+                if (py < by0 || py >= by1) continue;
+                uint8_t *prow = prev_y8 + (size_t)py * W;
+                for (int ox = -r; ox <= r; ox++) {
+                    if (ox * ox + oy * oy > r * r + 1) continue;
+                    int px = cx + ox;
+                    if (px >= bx0 && px < bx1) prow[px] = ink;
+                }
+            }
+            if (cx == x1 && cy == y1) break;
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; cx += sx; }
+            if (e2 <= dx) { err += dx; cy += sy; }
+        }
+    }
+
+    static uint8_t tile[384 * 384];
+    for (int row = 0; row < bh; row++) {
+        memcpy(tile + (size_t)row * bw, prev_y8 + (size_t)(by0 + row) * W + bx0, (size_t)bw);
+    }
+
+    FBInkConfig c = cfg;
+    c.is_flashing = false;
+    c.dithering_mode = HWD_PASSTHROUGH;
+    c.ignore_alpha = !g_color_bpp32;
+    c.wfm_mode = g_color ? WFM_DU : WFM_A2;
+    c.no_refresh = (g_cfa || g_rawmtk || g_color_bpp32);
+    if (g_color_bpp32) {
+        static uint32_t tile32[384 * 384];
+        size_t np = (size_t)bw * bh;
+        for (size_t i = 0; i < np; i++) {
+            uint32_t v = tile[i];
+            tile32[i] = 0xFF000000u | (v << 16) | (v << 8) | v;
+        }
+        fbink_print_raw_data(fbfd, (const unsigned char *)tile32, bw, bh, np * 4, (short)bx0, (short)by0, &c);
+    } else {
+        fbink_print_raw_data(fbfd, tile, bw, bh, (size_t)bw * bh, (short)bx0, (short)by0, &c);
+    }
+    if (c.no_refresh) {
+        int saved_cfa = g_cfa;
+        if (g_color_bpp32) g_cfa = 1; /* SKIP_CFA for instant B&W ink stroke */
+        refresh_cfa(bx0, by0, bw, bh, &c);
+        g_cfa = saved_cfa;
+    }
+    if (!cl_valid) { cl_x0 = bx0; cl_y0 = by0; cl_x1 = bx1; cl_y1 = by1; cl_valid = 1; }
+    else {
+        if (bx0 < cl_x0) cl_x0 = bx0;
+        if (by0 < cl_y0) cl_y0 = by0;
+        if (bx1 > cl_x1) cl_x1 = bx1;
+        if (by1 > cl_y1) cl_y1 = by1;
+    }
+    cl_last = now_ms();
+}
+
+static void stylus_poll(const char *sleepf)
+{
+    if (stylus_fd < 0) return;
+    struct input_event ev[64];
+    struct st_seg segs[64];
+    int nseg = 0;
+    ssize_t n;
+    int sleeping = (sleepf && access(sleepf, F_OK) == 0);
+    while ((n = read(stylus_fd, ev, sizeof(ev))) > 0) {
+        int cnt = (int)(n / (ssize_t)sizeof(ev[0]));
+        for (int i = 0; i < cnt; i++) {
+            if (ev[i].type == EV_ABS) {
+                if (ev[i].code == ABS_X) st_raw_x = ev[i].value;
+                else if (ev[i].code == ABS_Y) st_raw_y = ev[i].value;
+                else if (ev[i].code == ABS_PRESSURE) st_raw_p = ev[i].value;
+            } else if (ev[i].type == EV_KEY) {
+                if (ev[i].code == BTN_TOUCH) {
+                    st_down = ev[i].value != 0;
+                    if (!st_down) {
+                        if (nseg > 0) { stylus_flush_box(segs, nseg); nseg = 0; }
+                        g_stylus_active = 0; st_has_prev = 0; st_moved = 0;
+                    }
+                } else if (ev[i].code == BTN_TOOL_RUBBER) {
+                    st_rubber = ev[i].value != 0;
+                    if (st_rubber) {
+                        if (nseg > 0) { stylus_flush_box(segs, nseg); nseg = 0; }
+                        g_stylus_active = 0;
+                    }
+                }
+            } else if (ev[i].type == EV_SYN && ev[i].code == SYN_REPORT) {
+                if (sleeping || !st_down || st_rubber || !g_stylus_ink) continue;
+                int px = (int)((long long)(st_raw_x - st_xmin) * (W - 1) / (st_xmax - st_xmin));
+                int py = (int)((long long)(st_raw_y - st_ymin) * (H - 1) / (st_ymax - st_ymin));
+                if (px < 0) px = 0; else if (px >= W) px = W - 1;
+                if (py < 0) py = 0; else if (py >= H) py = H - 1;
+                if (!st_has_prev) {
+                    st_x0 = st_px = px; st_y0 = st_py = py;
+                    st_has_prev = 1; st_moved = 0;
+                } else {
+                    if (!st_moved && (abs(px - st_x0) + abs(py - st_y0) >= 3)) {
+                        st_moved = 1;
+                        g_stylus_active = 1;
+                    }
+                    if (st_moved && (px != st_px || py != st_py)) {
+                        if (nseg >= 64) { stylus_flush_box(segs, nseg); nseg = 0; }
+                        segs[nseg++] = (struct st_seg){ st_px, st_py, px, py, stylus_nib_radius() };
+                        st_px = px; st_py = py;
+                    }
+                }
+            }
+        }
+    }
+    if (nseg > 0) stylus_flush_box(segs, nseg);
+}
+
 static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 {
     int sfd = open(shm, O_RDWR | O_CREAT, 0660);
@@ -2737,13 +3275,16 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         if (pthread_create(&th, NULL, waiter_main, NULL) == 0) waiter_on = 1;
     }
     int pfd = waiter_on ? busy_pipe[0] : -1;
+    stylus_open();
     while (!quit) {
         bg_tick(sleepf);    /* gesture badge (BADGE) */
         fd_set rf;
         FD_ZERO(&rf);
         FD_SET(ffd, &rf);
         if (pfd >= 0) FD_SET(pfd, &rf);
+        if (stylus_fd >= 0) FD_SET(stylus_fd, &rf);
         int maxfd = ffd > pfd ? ffd : pfd;
+        if (stylus_fd > maxfd) maxfd = stylus_fd;
         /* no timeout while idle: sleep until the Android side posts something, a refresh finishes or a signal arrives.
            A deadline only while a frame is held back or a clean-up is due. */
         long long deadline = -1, nowt = now_ms();
@@ -2778,10 +3319,11 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             long long left = deadline - nowt;
             struct timeval tvh = {(long)((left > 0 ? left : 0) / 1000), (long)(((left > 0 ? left : 0) % 1000) * 1000)};
             sr = select(maxfd + 1, &rf, NULL, NULL, &tvh);
-        } else sr = select(maxfd + 1, &rf, NULL, NULL, NULL);
+        } else { if (g_adaptive) g_adapt_state = AS_IDLE; sr = select(maxfd + 1, &rf, NULL, NULL, NULL); }
         if (sr < 0) { if (errno != EINTR) usleep(1000); continue; }
         g_tlog = timing_flag && access(timing_flag, F_OK) == 0;
         int panel_event = 0;
+        if (sr > 0 && stylus_fd >= 0 && FD_ISSET(stylus_fd, &rf)) stylus_poll(sleepf);
         if (sr > 0 && pfd >= 0 && FD_ISSET(pfd, &rf)) { char junk[64]; while (read(pfd, junk, sizeof(junk)) > 0) {} panel_event = 1; }
         long long struck_dt = -1;
         pthread_mutex_lock(&swipe_mu);
@@ -2807,7 +3349,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         }
         if (sr == 0 || (panel_event && !FD_ISSET(ffd, &rf))) {
             nowt = now_ms();
-            if (access(sleepf, F_OK) == 0) { held_page = -1; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; fr_valid = 0; bg_dirty = 0; continue; }
+            if (access(sleepf, F_OK) == 0) { held_page = -1; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; fr_valid = 0; bg_dirty = 0; g_scroll_vel = 0; g_adapt_state = AS_IDLE; adapt_last_motion_ms = 0; continue; }
             if (held_page >= 0) {
                 int expired = nowt >= held_until;
                 if (held_why == 4) {   /* launch hold: the badge after 600 ms, then wait for content / the end of LAUNCH */
@@ -2817,6 +3359,23 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                         continue;
                     }
                     launch_end("timeout");
+                }
+                if (held_why == 7) {
+                    int bms = adapt_budget_ms();
+                    if (!expired && (busy_any(nowt) || (adapt_last_motion_ms > 0 && nowt - adapt_last_motion_ms < bms))) {
+                        long long next_due = adapt_last_motion_ms + bms;
+                        if (next_due < nowt + 10) next_due = nowt + 10;
+                        held_until = next_due;
+                        continue;
+                    }
+                    int hp = held_page, hm = held_mode;
+                    held_page = -1;
+                    req_y0 = -1; pend_y0 = -1; need_full = 1;
+                    if (show_page(fbmem, hp, hm, 0, 0, 0) == 0) {
+                        last_draw_ms = nowt;
+                        adapt_last_motion_ms = nowt;
+                    }
+                    continue;
                 }
                 if ((held_why == 1 || held_why == 3 || held_why == 5 || held_why == 6) && !expired) continue;   /* a hold only ends by its deadline or a new frame */
                 int hp = held_page, hm = held_mode;
@@ -2867,24 +3426,27 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if (scroll_raw_y8) {
                     scroll_raw_y8 = 0;
                     if (!g_rot) {
+                        int cy0 = big ? 0 : (lf_on && y0 > 0 ? y0 - 1 : y0);
+                        int cy1 = big ? H : (lf_on && y1 < H ? y1 + 1 : y1);
                         if (color_active()) {
-                            rgba_to_color(page_base(fbmem, last_page), W * 4, 0, 0, W, H, cur_rgba, cur_y8);
-                            lightf_pass(cur_y8, W, W, H, 0, H);
-                            lightf_color_sync(cur_rgba, cur_y8, W, 0, H);
+                            rgba_to_color(page_base(fbmem, last_page), W * 4, 0, cy0, W, cy1 - cy0,
+                                          cur_rgba + (size_t)cy0 * W * 4, cur_y8 + (size_t)cy0 * W);
+                            lightf_pass(cur_y8, W, W, H, cy0, cy1);
+                            lightf_color_sync(cur_rgba, cur_y8, W, cy0, cy1);
                         } else if (last_page == PAGE_Y8 && fby8_ok()) {
-                            y8_apply_lut_rows(fby8map, W, 0, H, cur_y8);
-                            lightf_pass(cur_y8, W, W, H, 0, H);
+                            y8_apply_lut_rows(fby8map, W, cy0, cy1, cur_y8);
+                            lightf_pass(cur_y8, W, W, H, cy0, cy1);
                         } else {
-                            rgba_to_y8_opaque(page_base(fbmem, last_page), W * 4, 0, 0, W, H, cur_y8);
-                            lightf_pass(cur_y8, W, W, H, 0, H);
+                            rgba_to_y8_opaque(page_base(fbmem, last_page), W * 4, 0, cy0, W, cy1 - cy0, cur_y8 + (size_t)cy0 * W);
+                            lightf_pass(cur_y8, W, W, H, cy0, cy1);
                         }
                     }
                 }
                 if (g_tlog) fprintf(stderr, "[%lld] epd: scroll cleanup %dx%d+%d+%d\n", nowt, x1 - x0, y1 - y0, x0, y0);
-                g_cleaning = 1;
-                /* inverted: M_QPASS is skipped in push_y8, while scroll drew 1-bit DU/A2 and may have recomputed cur_y8;
-                   use M_REAGL so set_wfm downgrades it to non-flashing GL16 PARTIAL and pushes the clean gray frame. */
-                int cm = g_invert ? M_REAGL : M_QPASS;
+                g_cleaning = 1; if (g_adaptive) g_adapt_state = AS_CLEANUP;
+                /* Scroll cleanup clears 1-bit DU/A2 text ghosting with M_REAGL (GLR16 FULL; set_wfm downgrades
+                   inverted/dark frames to non-flashing GL16 PARTIAL automatically). */
+                int cm = M_REAGL;
                 if (big) push_region(0, 0, W, H, cm); else push_region(x0, y0, x1, y1, cm);
                 g_cleaning = 0;
                 if (qp_valid && (big || (qp_x0 >= x0 && qp_y0 >= y0 && qp_x1 <= x1 && qp_y1 <= y1))) { qp_valid = 0; qp_n = 0; qp_lowq = 0; qp_done = nowt; }
@@ -2943,6 +3505,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             else if (!strcmp(line, "FULL")) full = 1;
             else if (!strcmp(line, "VERIFY")) verify_page(fbmem);
             else if (!strncmp(line, "QPASS", 5)) { int v; if (sscanf(line + 5, "%d", &v) == 1 && v >= 0 && v <= 5000) { qpass_ms = v; if (!v) qp_valid = 0; } }
+            else if (!strncmp(line, "STYLUS", 6)) { int v; if (sscanf(line + 6, "%d", &v) == 1) { g_stylus_ink = v != 0; if (!g_stylus_ink) g_stylus_active = 0; fprintf(stderr, "epd: stylus direct ink=%d\n", g_stylus_ink); } }
             else if (!strncmp(line, "COLOR", 5)) {
                 int v;
                 if (sscanf(line + 5, "%d", &v) == 1 && v >= 0 && v <= 2) {
@@ -3044,7 +3607,10 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 /* DIR <dir>: only the direction; the step count comes from ANIM/--anim-steps.
                    Older vinput binaries sent "DIR x 12" and silently overrode the 6-step setting. */
                 int d = anim_dir;
-                if (sscanf(line + 3, "%d", &d) >= 1 && d >= 0 && d <= 3) anim_dir = d;
+                if (sscanf(line + 3, "%d", &d) >= 1) {
+                    if (d >= 0 && d <= 3) { anim_dir_raw = d; anim_dir = d; }
+                    else if (d >= 10 && d <= 13) { anim_dir_raw = d; anim_dir = d - 10; }
+                }
             }
             else if (!strncmp(line, "ANIMHOLD", 8)) {   /* ANIMHOLD <ms>: page-slide hold quiet window (0 = off); checked before ANIM */
                 int v;
@@ -3058,7 +3624,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 /* ANIM <0|1> [dir] [steps] [min_pct]: enable/disable the MTK hardware page-turn animation */
                 int a = anim_mode, d = anim_dir, s = anim_steps, mp = anim_min_pct;
                 if (sscanf(line + 4, "%d %d %d %d", &a, &d, &s, &mp) >= 1) {
-                    anim_mode = (a >= 0 && a <= 6) ? a : 1;
+                    anim_mode = (a >= 0 && a <= 7) ? a : 1;
+                    if (anim_mode == 0) { anim_next = 0; once_dir = -1; }
                     if (d >= 0 && d <= 3) anim_dir = d;
                     if (s > 0) anim_steps = s > MTK_MAX_SWIPE ? MTK_MAX_SWIPE : s;
                     if (mp > 0 && mp <= 100) anim_min_pct = mp;
@@ -3104,22 +3671,47 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if (scroll_delay_ms <= 0) { /* off */ }
                 else if (v && !scroll_on) { scroll_on = 1; scroll_t_on = t; scroll_frames = 0; if (tlog) fprintf(stderr, "[%lld] epd: scroll begin\n", t); }
                 else if (!v && scroll_on) {
-                    scroll_on = 0; scroll_t_off = t;
+                    scroll_on = 0; scroll_t_off = t; g_scroll_vel = 0;
                     if (tlog) fprintf(stderr, "[%lld] epd: scroll end after %lld ms, %d frames\n", t, t - scroll_t_on, scroll_frames);
                     if (held_why == 6 && held_page >= 0) held_until = t + 180;
+                    if (held_why == 7 && held_page >= 0) held_until = t;
                 }
             }
             else if (!strncmp(line, "GCN", 3)) { int v; if (sscanf(line + 3, "%d", &v) == 1 && v >= 0 && v <= 1000) { gc_every = v; gc_count = 0; } }
             else if (!strncmp(line, "NEWWIN", 6)) { int v = 1; sscanf(line + 6, "%d", &v); newwin_until = v ? now_ms() + 3000 : 0; if (v) launch_just_ended = 0; }
             else if (!strncmp(line, "MONO", 4)) { int v; if (sscanf(line + 4, "%d", &v) == 1 && v >= 0 && v <= 254) mono_level = v; }
             else if (!strncmp(line, "MAXDEFER", 8)) { int v; if (sscanf(line + 8, "%d", &v) == 1 && v >= 0 && v <= 10000) max_defer_ms = v; }
-            else if (!strcmp(line, "STATS"))
-                fprintf(stderr, "[%lld] epd: stats sent=%lu flash=%lu qpass=%lu scroll_frames=%lu scroll_clean=%lu scroll_held=%lu gcn=%lu newwin=%lu text_nodither=%lu\n",
-                        now_ms(), n_sent, n_flash, n_qpass, n_scroll_frames, n_scroll_clean, n_scroll_held, n_gcn, n_newwin, n_text_nodither);
+            else if (!strncmp(line, "ADAPTIVE", 8)) {
+                int v;
+                if (sscanf(line + 8, "%d", &v) == 1) {
+                    g_adaptive = v != 0;
+                    if (!g_adaptive) { g_adapt_state = AS_IDLE; g_scroll_vel = 0; adapt_last_motion_ms = 0; }
+                }
+            }
+            else if (!strncmp(line, "VEL", 3)) {
+                int v;
+                if (sscanf(line + 3, "%d", &v) == 1) g_scroll_vel = v < 0 ? 0 : v > 20000 ? 20000 : v;
+            }
+            else if (!strcmp(line, "STATS")) {
+                int ed, ed4, eg;
+                pthread_mutex_lock(&busy_mu);
+                ed = ema_du_ms; ed4 = ema_du4_ms; eg = ema_gray_ms;
+                pthread_mutex_unlock(&busy_mu);
+                fprintf(stderr, "[%lld] epd: stats sent=%lu flash=%lu qpass=%lu scroll_frames=%lu scroll_clean=%lu scroll_held=%lu gcn=%lu newwin=%lu text_nodither=%lu tile_dither=%lu adaptive=%d state=%d ema=%d/%d/%d adapt_skip=%lu fastpage=%lu\n",
+                        now_ms(), n_sent, n_flash, n_qpass, n_scroll_frames, n_scroll_clean, n_scroll_held, n_gcn, n_newwin, n_text_nodither, n_tile_dither,
+                        g_adaptive, g_adapt_state, ed, ed4, eg, n_adapt_skip, n_adapt_fastpage);
+            }
             else if (!strncmp(line, "NOFLIP", 6)) { int v; if (sscanf(line + 6, "%d", &v) == 1 && v >= 0 && v <= 5000) noflip_until = now_ms() + v; }
             else if (!strncmp(line, "SETTLE2", 7)) { int v; if (sscanf(line + 7, "%d", &v) == 1 && v >= 0 && v <= 400) settle_first = v; }
             else if (!strncmp(line, "SCROLLDU", 8)) { int v; if (sscanf(line + 8, "%d", &v) == 1 && v >= 0 && v <= 5000) { burst_du_ms = waiter_on ? v : 0; if (!v) burst_dirty = 0; } }
-            else if (!strncmp(line, "IMG", 3)) { int v; if (sscanf(line + 3, "%d", &v) == 1 && v >= 0 && v <= 100) img_gray_pct = v; }
+            else if (!strncmp(line, "IMG", 3)) {
+                int v;
+                if (sscanf(line + 3, "%d", &v) == 1 && v >= 0 && v <= 100) {
+                    img_gray_pct = v;
+                    if (v == 0) { qpass_ms = 0; qp_valid = 0; qp_n = 0; qp_lowq = 0; }
+                    else if (qpass_ms == 0) { qpass_ms = 300; }
+                }
+            }
             else if (!strncmp(line, "FLIPGAP", 7)) { int v; if (sscanf(line + 7, "%d", &v) == 1 && v >= 0 && v <= 5000) flip_gap_ms = v; }   /* FLIPGAP <ms>: see flip_gap_ms */
             else if (!strncmp(line, "TOL", 3)) { int v; if (sscanf(line + 3, "%d", &v) == 1) g_tolerant = v != 0; }   /* TOL <0|1>: tolerant change detection */
             else if (!strncmp(line, "REAGL", 5)) { int v; if (sscanf(line + 5, "%d", &v) == 1 && v >= 1 && v <= 100) reagl_min = v; }
@@ -3196,7 +3788,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             long long now_s = now_ms();
             int page_band = rall || (ry1 > ry0 && ry0 <= LH * 22 / 100 && ry1 >= LH * 78 / 100 && (ry1 - ry0) * 5 >= LH * 2);
             if (!(have || page >= 0) || settle_ms <= 0 || pace || redraw || full || quit || now_s - last_draw_ms > 350 ||
-                scroll_active(now_s) ||
+                scroll_active(now_s) || (g_adaptive && now_s - last_input_ms < 800) ||
                 (!merged && turn_quiet_ms == 0 && page_band && now_s - last_input_ms < 800)) break;
         }
         {
@@ -3227,7 +3819,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 
         if (access(sleepf, F_OK) == 0) {   /* screensaver / boot splash: drop, but remember which page is the newest */
             if (page >= 0) last_page = page;
-            held_page = -1; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; fr_valid = 0; bg_dirty = 0;
+            held_page = -1; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; fr_valid = 0; bg_dirty = 0; g_scroll_vel = 0; g_adapt_state = AS_IDLE; adapt_last_motion_ms = 0;
             continue;
         }
         /* last_draw_ms arms the settle merging for the frames that follow closely. It used to be set for every frame, also
@@ -3313,6 +3905,21 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 continue;
             }
             if (held_why == 6) { if (held_page >= 0) mode = mode_max(mode, held_mode); held_page = -1; }
+            if (g_adaptive && mode == M_AUTO && scroll_active(nowt2) && waiter_on && prev_valid) {
+                int bms = adapt_budget_ms();
+                int over_defer = (held_page >= 0 && held_why == 7 && max_defer_ms > 0 && nowt2 - held_t0 >= max_defer_ms);
+                if (!over_defer && (busy_any(nowt2) || (adapt_last_motion_ms > 0 && nowt2 - adapt_last_motion_ms < bms))) {
+                    if (held_page < 0 || held_why != 7) held_t0 = nowt2;
+                    held_page = page; held_mode = mode_max(mode, held_mode); held_why = 7;
+                    long long next_due = adapt_last_motion_ms + bms;
+                    if (next_due < nowt2 + 10) next_due = nowt2 + 10;
+                    held_until = next_due;
+                    last_page = page; need_full = 1; n_adapt_skip++;
+                    g_adapt_state = AS_MOTION;
+                    continue;
+                }
+                if (held_why == 7) { mode = mode_max(mode, held_mode); held_page = -1; }
+            }
             /* a hold that frames keep renewing (an endless animation) is drawn at its cap: the timeout branch only runs
                when no frame comes */
             int overdue = held_page >= 0 && nowt2 >= held_until && (held_why == 5 || held_why == 3);
@@ -3365,7 +3972,14 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (r && g_tlog)
                 fprintf(stderr, "[%lld] epd: kept back (%s)\n", now_ms(), r == 1 ? "small change" : r == 3 ? "page-count flash, waiting for the picture to settle" : r == 4 ? "edge strip: page-slide hold" : "panel busy");
             if (r == 2) { held_page = page; held_mode = mode; held_why = 2; if (!was_paced) held_until = nowt2 + 700; }
-            if (n_sent != sent0) last_draw_ms = tframe;
+            if (n_sent != sent0) {
+                last_draw_ms = tframe;
+                if (g_adaptive) {
+                    if (scroll_active(tframe)) { adapt_last_motion_ms = tframe; g_adapt_state = AS_MOTION; }
+                    else if (mode == M_FULL) g_adapt_state = AS_FLASH;
+                    else g_adapt_state = AS_READING;
+                }
+            }
         }
         else if (have) push(fbmem, bx0, by0, bx1 - bx0, by1 - by0, mode);
     }
@@ -3405,7 +4019,7 @@ static int cmd_paint(const char *shm, const char *fifo, int page, int variant)
 
 /* --rt <prio>: SCHED_FIFO at this priority (1..20), SCHED_RESET_ON_FORK so the programs we start do not inherit it.
    On two cores the app drawing a scroll keeps both busy and this program waited 4-12 ms per frame in the run queue
-   (docs/follow-finger.md). Failure (no CAP_SYS_NICE, RT budget 0) is only logged. 0 = back to normal scheduling. */
+  . Failure (no CAP_SYS_NICE, RT budget 0) is only logged. 0 = back to normal scheduling. */
 static void set_rt(int prio, const char *who)
 {
     static int cur = 0;           /* 0 = normal scheduling; a later call with 0 goes back to it */
@@ -3435,6 +4049,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--anim-hold") && i + 1 < argc) anim_quiet_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pace") && i + 1 < argc) pace = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--adaptive") && i + 1 < argc) g_adaptive = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--clean") && i + 1 < argc) clean_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scroll-delay") && i + 1 < argc) scroll_delay_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scroll-style") && i + 1 < argc) scroll_style = atoi(argv[++i]) == 2 ? 2 : 1;
@@ -3455,7 +4070,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--invert") && i + 1 < argc) g_invert = atoi(argv[++i]) != 0;
         else if (!strcmp(argv[i], "--settle-first") && i + 1 < argc) settle_first = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scroll-du") && i + 1 < argc) burst_du_ms = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--img-gray") && i + 1 < argc) img_gray_pct = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--img-gray") && i + 1 < argc) {
+            img_gray_pct = atoi(argv[++i]);
+            if (img_gray_pct <= 0) { img_gray_pct = 0; qpass_ms = 0; }
+            else if (qpass_ms == 0) { qpass_ms = 300; }
+        }
         else if (!strcmp(argv[i], "--qpass") && i + 1 < argc) qpass_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--flip-gap") && i + 1 < argc) flip_gap_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tolerant") && i + 1 < argc) g_tolerant = atoi(argv[++i]) != 0;
@@ -3466,6 +4085,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rt") && i + 1 < argc) rt_prio = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scroll-a2") && i + 1 < argc) scroll_a2 = atoi(argv[++i]) == 1;
         else if (!strcmp(argv[i], "--y8") && i + 1 < argc) g_y8 = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--stylus") && i + 1 < argc) g_stylus_dev = argv[++i];
+        else if (!strcmp(argv[i], "--stylus-ink") && i + 1 < argc) g_stylus_ink = atoi(argv[++i]) != 0;
         else if (na < 8) args[na++] = argv[i];
     }
     if (na < 1) { fprintf(stderr, "usage: %s run|test|file ...\n", argv[0]); return 2; }

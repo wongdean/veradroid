@@ -379,7 +379,7 @@ echo "$out_nw2" | grep -q '^GRACE_OFF=0$' || fail "net_watch_tick tore down eth0
 echo "$out_nw2" | grep -q '^LATE_OFF=1$' || fail "net_watch_tick did not sync offline after wake grace expired: $out_nw2"
 
 # Upstream 2.0.22-2.0.25 ports: thirds/exclude fix, appprof 8-key global protect, home ANIM 0, mlan0 DNS
-grep -q 'excl && !strcmp(G_EB\[t\], "back")' input/vinput.c || fail "vinput.c missing 2.0.22 thirds back-exclude fix"
+grep -q 'int eb = EDGE_BACK && G_EDGE_BACK && !excl' input/vinput.c || grep -q 'excl && !strcmp(G_EB\[t\], "back")' input/vinput.c || fail "vinput.c missing 2.0.22/2.0.78 back-exclude fix"
 grep -q 'H > 1800 && EDGE > 0 && EDGE < 160' input/vinput.c || fail "vinput.c missing 2.0.22 tall-panel EDGE scaling"
 grep -q 'sensor_sync();' input/vinput.c || fail "vinput.c lost KT7 sensor_sync gating"
 for h in pw6 k49 legacy; do
@@ -1480,6 +1480,54 @@ EOF
     # I) st.online_fail guard & set on online grow failure
     grep -q '\[ -f \$W/st\.online_fail \] && return 0' "$b_up/lib/storage.sh" || fail "$h_up storage.sh missing st.online_fail check"
     grep -q 'touch "\$W/st\.online_fail"' "$b_up/lib/storage.sh" || fail "$h_up storage.sh missing st.online_fail latch"
+
+    # J) Upstream 2.0.78 selective merge checks
+    grep -q '^    THAW_HOME=0 ' "$b_up/lib/settings.sh" || fail "$h_up settings.sh missing THAW_HOME=0"
+    grep -q 'THAW_HOME:-0' "$b_up/../boot/veradroid.sh" && grep -q 'appprof_fg "\$_thp"' "$b_up/../boot/veradroid.sh" || fail "$h_up veradroid.sh missing THAW_HOME stay logic"
+    grep -q 'hostnet_eth_kick' "$b_up/lib/network.sh" || fail "$h_up network.sh missing hostnet_eth_kick"
+    grep -q 'fonts/Kindle' "$b_up/lib/container.sh" && grep -q 'KindleUserFonts' "$b_up/lib/container.sh" || fail "$h_up container.sh missing KindleUserFonts / fonts/Kindle mount"
+    grep -q 'WeRead\\/Fonts\\/' "$b_up/stop.sh" || fail "$h_up stop.sh missing WeRead/Fonts unmount"
+    grep -q 'sr_stk=' "$b_up/lib/sleep.sh" || fail "$h_up sleep.sh missing sr_stk log fix"
+
+    # J1) sleep_reconcile ignores active exiting lock even while not frozen
+    mkdir -p "$U/w/exiting"
+    echo $$ > "$U/w/exiting/pid"
+    echo saver > "$U/w/sleep.cur"
+    out_ex=$(U="$U" sh -c '
+        W="$U/w"; X="$U/w/kfb"
+        . "'"$b_up"'/lib/sleep.sh"
+        sleep_raw_state() { echo active; }
+        sleep_state() { echo active; }
+        sleep_apply() { echo "CALLED" >> "$U/ex.log"; }
+        freezer_state() { echo FREEZING; }
+        sleep_reconcile
+        [ ! -f "$U/ex.log" ] && echo OK
+    ' 2>&1) || fail "$h_up sleep_reconcile exiting guard crashed: $out_ex"
+    echo "$out_ex" | grep -q '^OK$' || fail "$h_up sleep_reconcile fired during active exiting lock: $out_ex"
+
+    # J2) wifi_idle_tick wakes Wi-Fi when lasttouch is newer than wifi.idleoff
+    touch -t 202612090100.00 "$U/w/wifi.idleoff"
+    touch -t 202612090105.00 "$U/w/kfb/lasttouch"
+    : > "$U/w/wset"
+    out_tw=$(U="$U" sh -c '
+        W="$U/w"; X="$U/w/kfb"
+        t() { :; }; wifi_dev() { echo wlan0; }
+        wifi_set() { echo "SET $1" >> "$U/w/wset"; return 0; }
+        status_write() { echo "SYNC" >> "$U/w/wset"; }
+        WIFI_IDLE_OFF_MIN=5; WIFI_NONET_OFF_MIN=0
+        . "'"$b_up"'/lib/memkeep.sh"
+        wifi_idle_tick
+        echo "LEFT=$([ -f "$W/wifi.idleoff" ] && echo 1 || echo 0) $(tr "\n" ";" < "$U/w/wset")"
+    ' 2>&1) || fail "$h_up wifi_idle_tick touch-wake crashed: $out_tw"
+    echo "$out_tw" | grep -q 'LEFT=0 SET 1;SYNC;' || fail "$h_up wifi_idle_tick touch-wake failed: $out_tw"
+
+    case "$h_up" in
+        pw6|k49)
+            awk '/epd_send_smooth/{s=NR} /epd_send QPASS/{q=NR} END{exit !(s && q && q > s)}' "$b_up/lib/settings.sh" || fail "$h_up settings.sh: epd_send QPASS must run after epd_send_smooth"
+            awk '/veradroid-epd run/{ if (!match($0, /--img-gray.*--qpass/)) exit 1; ok=1 } END{exit !ok}' "$b_up/lib/container.sh" || fail "$h_up container.sh: --qpass must appear after --img-gray"
+            ;;
+    esac
 done
+grep -q 'NOFLIP 1500' input/vinput.c && grep -q 'sensor_sync' input/vinput.c || fail "vinput.c missing NOFLIP 1500 or sensor_sync"
 
 echo "PASS kt7-power-slim"

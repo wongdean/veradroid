@@ -260,6 +260,17 @@ net_slirp_restart() {
         ) </dev/null >/dev/null 2>&1 &
     fi
 }
+hostnet_eth_kick() {
+    type adb_sh_t >/dev/null 2>&1 || return 1
+    hk_s=$(adb_sh_t 15 'dumpsys ethernet' 2>/dev/null | tr -d '\r')
+    printf '%s\n' "$hk_s" | grep -q 'Link state: down' || printf '%s\n' "$hk_s" | grep -q 'NetworkAgent: null' || return 1
+    printf '%s\n' "$hk_s" | grep -q 'IP assignment: DHCP' && printf '%s\n' "$hk_s" | grep -q 'Proxy settings: NONE' || return 1
+    adb_sh_t 15 'service call ethernet 2 i32 1 s16 UNASSIGNED s16 NONE' >/dev/null 2>&1
+    sleep 2
+    adb_sh_t 15 'service call ethernet 2 i32 1 s16 DHCP s16 NONE' >/dev/null 2>&1
+    t "net: android's ethernet tracking was stuck ($(printf '%s\n' "$hk_s" | grep -m1 'Link state' | sed 's/^ *//')): restarted it"
+    return 0
+}
 netd_wedged() { # chroot 模式：netd 有线程一直在跑（老 netd 的 clearTetheringRules 死循环）
     np=$(chroot /proc/$(cat $W/pid)/root /system/bin/toybox pidof netd 2>/dev/null | cut -d' ' -f1)
     [ -n "$np" ] || np=$(for d in /proc/[0-9]*; do [ "$(cat $d/comm 2>/dev/null)" = netd ] && { echo ${d#/proc/}; break; }; done)
@@ -398,7 +409,9 @@ net_heal() {
         hostnet_fix_rules
         [ "$(net_sig | cut -d' ' -f1)" = "$(sed -n 's/^iface=//p' $X/hostnet 2>/dev/null)" ] && hostnet_write >/dev/null
         type dns_apply >/dev/null 2>&1 && dns_apply
-        if netd_wedged; then
+        if hostnet_eth_kick; then
+            sleep 12
+        elif netd_wedged; then
             t "net: netd ($np) is spinning (old netd, wlan0 was removed): ending it, init restarts it"
             kill -9 "$np" 2>/dev/null; sleep 8
         else

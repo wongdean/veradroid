@@ -148,7 +148,7 @@ display_start() {
     fi
     epd_pd=-1; case "$KFB_PWRDOWN" in ""|*[!0-9]*) ;; *) epd_pd=$KFB_PWRDOWN ;; esac   # 面板掉电延时，没设 / off = 不碰
     : > $W/epd.log   # 追加方式打开：watchdog 的 log_cap 截短它时，显示桥接着写在新的末尾（不会留下空洞）
-    $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} --color ${KFB_COLOR:-1} --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-120} --hold ${KFB_HOLD:-70} --qpass ${KFB_QPASS:-0} --pace ${KFB_PACE:-0} --clean ${KFB_CLEAN:-0} --scroll-delay ${KFB_SCROLLDELAY:-500} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 ${KFB_SCROLLWFM:-0} --scroll-du ${KFB_SCROLLDU:-0} --img-gray ${KFB_IMG:-0} --gcn ${KFB_GCN:-0} --mono ${KFB_MONO:-0} --max-defer ${KFB_MAXDEFER:-1200} --flip-input ${KFB_FLIPINPUT:-1000} --reagl-min ${KFB_REAGL_MIN:-35} --anim-mode ${KFB_ANIM_MODE:-1} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --swipe ${KFB_SWIPE:-1} --pwrdown $epd_pd --rt ${EPD_RT:-0} $(rot_args) >>$W/epd.log 2>&1 &
+    $VD/bin/veradroid-epd run $X/fb $X/epd.fifo $X/ctl --w ${viewWidth:-1272} --h ${viewHeight:-1696} --contrast ${KFB_CONTRAST:-1.3} --dither ${KFB_DITHER:-3} --flash ${KFB_FLASH:-0} --invert ${KFB_INVERT:-0} --lightf ${KFB_LIGHTF:-0} --darken ${KFB_DARKEN:-0} --color ${KFB_COLOR:-1} --y8 $(y8_enabled && echo 1 || echo 0) --mode ${KFB_MODE:-0} --settle ${KFB_SETTLE:-120} --hold ${KFB_HOLD:-70} --pace ${KFB_PACE:-0} --clean ${KFB_CLEAN:-0} --scroll-delay ${KFB_SCROLLDELAY:-500} --scroll-style ${KFB_SCROLLSTYLE:-1} --scroll-a2 ${KFB_SCROLLWFM:-0} --scroll-du ${KFB_SCROLLDU:-0} --img-gray ${KFB_IMG:-0} --qpass ${KFB_QPASS:-0} --gcn ${KFB_GCN:-0} --mono ${KFB_MONO:-0} --max-defer ${KFB_MAXDEFER:-1200} --flip-input ${KFB_FLIPINPUT:-1000} --reagl-min ${KFB_REAGL_MIN:-35} --anim-mode ${KFB_ANIM_MODE:-1} --anim-dir ${KFB_ANIM_DIR:-2} --anim-steps ${KFB_ANIM_STEPS:-12} --anim-min ${KFB_ANIM_MIN:-60} --swipe ${KFB_SWIPE:-1} --pwrdown $epd_pd --rt ${EPD_RT:-0} $(rot_args) >>$W/epd.log 2>&1 &
     echo $! > $W/epd.pid
     rot_deg > $W/rotate
     # 以后能不能当场转 180：0 度启动时没传 --vw，可见宽 != 行宽（PW5 无 FBInk）的机器转了会偏 12 像素，只能重启
@@ -915,6 +915,44 @@ run_in_ns() {
         mkdir -p $R/data/media/0/KindleFonts $R/data/media/0/Fonts
         [ -d /usr/java/lib/fonts ] && mount --bind /usr/java/lib/fonts $R/data/media/0/KindleFonts && mount -o remount,ro,bind $R/data/media/0/KindleFonts 2>/dev/null || true
         [ -d $VD/fonts ] && mount --bind $VD/fonts $R/data/media/0/Fonts
+        # 挂载 Kindle 原生用户字体目录（/mnt/base-us/fonts），只读绑进 Android 与微信读书子目录（保持 /sdcard/WeRead/Fonts 本身可写）；
+        # Android FUSE 会屏蔽符号链接，因此同时在 /sdcard/WeRead/Fonts/ 顶层按文件只读 bind-mount（最多 16 个 .ttf/.otf/.ttc），0 字节占用且 FUSE 可见。
+        if [ -d /mnt/base-us/fonts ] && [ ! -L /mnt/base-us/fonts ]; then
+            mkdir -p $R/data/media/0/KindleUserFonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null
+            chmod 777 $R/data/media/0/WeRead $R/data/media/0/WeRead/Fonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/KindleUserFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/KindleUserFonts 2>/dev/null || true
+            mount --bind /mnt/base-us/fonts $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/WeRead/Fonts/KindleFonts 2>/dev/null || true
+            # KOReader 选“系统字体”时扫的是存储根目录的 fonts/（会进子目录），看不到上面的 KindleUserFonts（QQ 群 #104，KT6）：
+            # 再只读挂一份到 fonts/Kindle。只挂子目录，不盖住用户自己放在 fonts/ 里的字体
+            mkdir -p $R/data/media/0/fonts/Kindle 2>/dev/null && mount --bind /mnt/base-us/fonts $R/data/media/0/fonts/Kindle 2>/dev/null && mount -o remount,ro,bind $R/data/media/0/fonts/Kindle 2>/dev/null || true
+            for _wf in $R/data/media/0/WeRead/Fonts/*; do
+                [ -L "$_wf" ] && rm -f "$_wf" 2>/dev/null || true
+                if [ -f "$_wf" ] && [ ! -s "$_wf" ] && ! grep -q " $_wf " /proc/mounts 2>/dev/null; then
+                    rm -f "$_wf" 2>/dev/null || true
+                fi
+            done
+            _wf_n=0
+            for _kf in /mnt/base-us/fonts/*; do
+                [ -f "$_kf" ] || continue
+                _kfn=${_kf##*/}
+                case "$_kfn" in
+                    *.ttf|*.TTF|*.otf|*.OTF|*.ttc|*.TTC)
+                        [ "$_wf_n" -ge 16 ] && break
+                        _wt="$R/data/media/0/WeRead/Fonts/$_kfn"
+                        [ -L "$_wt" ] && rm -f "$_wt" 2>/dev/null || true
+                        if [ -s "$_wt" ] && ! grep -q " $_wt " /proc/mounts 2>/dev/null; then
+                            continue
+                        fi
+                        : > "$_wt" 2>/dev/null || continue
+                        if mount --bind "$_kf" "$_wt" 2>/dev/null; then
+                            mount -o remount,ro,bind "$_wt" 2>/dev/null || true
+                            _wf_n=$((_wf_n + 1))
+                        else
+                            rm -f "$_wt" 2>/dev/null || true
+                        fi ;;
+                esac
+            done
+        fi
         chmod 777 $R/data/media/0/Fonts 2>/dev/null
         sysfont_mount        # 系统字体（SYSTEM_FONT）：上面 sysfont_prepare 准备好的才绑
         hosts_mount          # 容器 /etc/hosts（hosts_prepare）

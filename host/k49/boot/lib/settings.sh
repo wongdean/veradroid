@@ -31,6 +31,7 @@ settings_defaults() {
     KINDLE_UI=auto         # Android 在前台时 Kindle 自己的界面怎么处置（lib/framework.sh）：keep 只暂停 | freeze 再把后台进程冻住 |
                            # stop 把 Java 框架和书库程序停掉腾内存（返回 Kindle 约一分钟）| auto = 低内存模式用 stop，否则 freeze
     SYSTEM_APP=home        # 启动后打开什么：home 或包名
+    THAW_HOME=0            # 从冻结恢复（返回 Kindle 后再进来）：0 = 留在冻结前的界面，1 = 回桌面
     ANDROID_DNS="223.5.5.5 223.6.6.6"
     KFB_CONTRAST=1.3       # 显示：对比度曲线 gamma 1.0~2.5
     KFB_DITHER=3           # 硬件抖动：0 关，1/2/3 开（硬件只有开 / 关）。只用在有图片的刷新上，文字不抖动（epd.c text_no_dither）
@@ -424,8 +425,8 @@ settings_apply() {
     fi
     epd_send SET $KFB_CONTRAST $KFB_DITHER $KFB_FLASH $KFB_INVERT $KFB_MODE $KFB_SETTLE ${KFB_LIGHTF:-0} ${KFB_DARKEN:-0}
     epd_send HOLD ${KFB_HOLD:-70}
-    epd_send QPASS ${KFB_QPASS:-0}
     epd_send_smooth
+    epd_send QPASS ${KFB_QPASS:-0}
     if [ "${KFB_TELBLOCK:-1}" = 0 ]; then touch $X/notelblock; else rm -f $X/notelblock; fi
     # 面板掉电延时（docs/official-source-review.md 1.1）：数字 = 毫秒；off = 还给驱动原来的值；没设 = 不碰
     case "$KFB_PWRDOWN" in off) epd_send PWRDOWN -1 ;; ''|*[!0-9]*) ;; *) epd_send PWRDOWN $KFB_PWRDOWN ;; esac

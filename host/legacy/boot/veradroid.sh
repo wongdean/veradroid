@@ -264,6 +264,12 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         # 冻结期间 Kindle 上改了时区 / 12、24 小时制：告诉 Android（tz.sh，没变就什么都不做）
         ( sleep 3; tz_sync_live; time_format_apply ) </dev/null >>$LOG 2>&1 &
         type net_heal_kick >/dev/null 2>&1 && net_heal_kick thaw   # 冻着的时候 Kindle 的网络可能变了（network.sh）
+        # 从默认入口（home）恢复：默认留在冻结前的界面，不再把人带回桌面（#96）；THAW_HOME=1 时照旧回桌面
+        if [ "$APP" = home ] && [ "${THAW_HOME:-0}" != 1 ]; then
+            THAW_STAY=1; _thp=$(cat $W/appprof.pkg 2>/dev/null)
+            [ -n "$_thp" ] && type appprof_fg >/dev/null 2>&1 && appprof_fg "$_thp"
+            t "thaw: staying in ${_thp:-the app that was in front} (THAW_HOME=0)"
+        fi
         t "thawed"
     fi
     # Android 活着、没冻结，Kindle 界面却没有暂停（$FWD/paused 不在）：只可能是上一次退出 / 启动互相踩了（旧版本里 stop.sh 还没跑完
@@ -277,7 +283,7 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         storage_mount; log_reopen
         t "restart after inconsistent state: stopped, starting again"
     else
-    open_app
+    [ -n "${THAW_STAY:-}" ] || open_app
     vd_slog "android already running (pid $P): opened $APP"
     exit 0
     fi

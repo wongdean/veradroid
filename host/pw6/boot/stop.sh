@@ -157,6 +157,10 @@ if [ "$(cat $W/mode 2>/dev/null)" = chroot ] || hostns; then
     type hostnet_fix_rules >/dev/null 2>&1 && hostnet_fix_rules 2>/dev/null || true
     rm -f $W/mode
 fi
+# Unmount per-file RO font bind-mounts under WeRead/Fonts cleanly before unmounting $R/$SYS
+awk '/\/data\/media\/0\/WeRead\/Fonts\// { m=$2; gsub(/\\040/, " ", m); print length(m), m }' /proc/mounts 2>/dev/null | sort -rn | while read -r _ m; do
+    umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
+done
 # Unmount ALL WeRead/app tmpfs mounts under $SYS/data/data/com.tencent.weread.eink/* before unmounting $R/$SYS so umount never hits EBUSY
 awk -v wr="$SYS/data/data/com.tencent.weread.eink/" '$3 == "tmpfs" && (index($2, wr) == 1 || $2 ~ /\/files\/xlog$/) { print length($2), $2 }' /proc/mounts | sort -rn | while read -r _ m; do
     umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
