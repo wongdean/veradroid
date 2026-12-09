@@ -16,7 +16,10 @@ T=${TMPDIR:-/tmp}/vd-sleepwake.$$; mkdir -p "$T/bin"; trap 'kill $(cat "$T"/*.pi
 # ---- fake tools ----
 cat > "$T/bin/lipc-get-prop" <<EOF
 #!/bin/sh
-# lipc-get-prop -s com.lab126.powerd state
+# lipc-get-prop -s com.lab126.powerd state / isScreenSaver
+case "\$*" in
+    *isScreenSaver*) [ -s "$T/ss.val" ] && { cat "$T/ss.val"; exit 0; }; exit 1 ;;
+esac
 if [ -f "$T/hang.once" ]; then rm -f "$T/hang.once"; exec sleep 40; fi
 cat "$T/powerd.state" 2>/dev/null
 EOF
@@ -105,23 +108,54 @@ for S in host/legacy/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh host/pw6/boot/
     )
     [ -f "$T/rts.fail" ] && { cat "$T/rts.fail"; fail=1; rm -f "$T/rts.fail"; }
 
-    # ---- 2c. 3 consecutive __TIMEOUT__ must recover ----
+    # ---- 2c. __TIMEOUT__ handling: quiescent CPU stays in saver, awake CPU checks isScreenSaver / stuck recovery ----
     (
         W=$T/w_to; X=$T/x_to; VD=$T/vd_to; SYS=$T/sys_to; LOG=$T/log_to
-        rm -rf "$W" "$X" "$T/to.applied"; mkdir -p "$W" "$X/ctl" "$VD" "$SYS"
         export W X VD SYS LOG
         t() { :; }; sleep_plog() { :; }; alive() { return 0; }; freezer_state() { echo THAWED; }; kindle_ui_mode() { echo stop; }
-        . "$S"
         sleep_apply() { echo "$1" >> "$T/to.applied"; echo "$1" > "$W/sleep.cur"; [ "$1" = active ] && rm -f "$W/saver_frozen"; }
         sleep_raw_state() { echo __TIMEOUT__; }
-        sleep() { :; }
-        me=$$
-        echo $$ > "$W/sleep.pid"
-        echo saver > "$W/sleep.cur"
-        : > "$W/saver_frozen"
+        sleep() { _slp_n=$((_slp_n + 1)); [ "$_slp_n" -ge 8 ] && rm -f "$W/sleep.pid"; return 0; }
+        prep_to() {
+            rm -rf "$W" "$X" "$T/to.applied"; mkdir -p "$W" "$X/ctl" "$VD" "$SYS"
+            me=$$; echo $$ > "$W/sleep.pid"; echo saver > "$W/sleep.cur"; : > "$W/saver_frozen"
+            _slp_n=0; _tk=0
+        }
+
+        . "$S"
+        # Re-bind mocks after sourcing sleep.sh
+        sleep_apply() { echo "$1" >> "$T/to.applied"; echo "$1" > "$W/sleep.cur"; [ "$1" = active ] && rm -f "$W/saver_frozen"; }
+        sleep_raw_state() { echo __TIMEOUT__; }
+
+        # 2c-1: Quiescent CPU (tick delta 0 < SLEEP_STUCK_MIN_TICK=50) stays in saver even with isScreenSaver unavailable
+        prep_to
+        rm -f "$T/ss.val"
+        sleep_cpu_tick() { sct_t=100; }
         sleep_poll_saver
-        grep -qx active "$T/to.applied" 2>/dev/null || echo "FAIL $S: 3x __TIMEOUT__ did not recover active" > "$T/to.fail"
-        [ -f "$W/sleep.powerd_stuck" ] || echo "FAIL $S: 3x __TIMEOUT__ did not set powerd_stuck" > "$T/to.fail"
+        [ ! -s "$T/to.applied" ] && [ ! -f "$W/sleep.powerd_stuck" ] \
+            || { echo "FAIL $S: __TIMEOUT__ woke with quiescent CPU" > "$T/to.fail"; exit 1; }
+
+        # 2c-2: Awake CPU (+100 ticks/call) + isScreenSaver=1 stays in saver
+        prep_to
+        echo 1 > "$T/ss.val"
+        sleep_cpu_tick() { _tk=$((_tk + 100)); sct_t=$_tk; }
+        sleep_poll_saver
+        [ ! -s "$T/to.applied" ] && [ ! -f "$W/sleep.powerd_stuck" ] \
+            || { echo "FAIL $S: __TIMEOUT__ with isScreenSaver=1 falsely woke" > "$T/to.fail"; exit 1; }
+
+        # 2c-3: Awake CPU (+100 ticks/call) + isScreenSaver=0 wakes cleanly
+        prep_to
+        echo 0 > "$T/ss.val"
+        sleep_poll_saver
+        grep -qx active "$T/to.applied" 2>/dev/null && [ ! -f "$W/sleep.powerd_stuck" ] \
+            || { echo "FAIL $S: 2x __TIMEOUT__ + isScreenSaver=0 did not wake active" > "$T/to.fail"; exit 1; }
+
+        # 2c-4: Awake CPU (+100 ticks/call) + isScreenSaver unavailable forces wake & sets sleep.powerd_stuck
+        prep_to
+        rm -f "$T/ss.val"
+        sleep_poll_saver
+        grep -qx active "$T/to.applied" 2>/dev/null && [ -f "$W/sleep.powerd_stuck" ] \
+            || { echo "FAIL $S: unresponsive powerd did not force wake with sleep.powerd_stuck" > "$T/to.fail"; exit 1; }
     )
     [ -f "$T/to.fail" ] && { cat "$T/to.fail"; fail=1; rm -f "$T/to.fail"; }
 done

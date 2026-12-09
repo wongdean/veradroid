@@ -12,7 +12,7 @@ forbid() { grep -qE "$2" "$1" && { echo "FAIL $(basename "$1"): $3"; fail=1; } |
 forbid "$S/StatusBarService.java" 'Icons\.bar\(this, Icons\.Kind\.CHEV_D' 'status bar uses padded Icons.bar for the chevron (clipped)'
 # the thin line chevron (2 px) looked broken on e-ink (user report 2026-11-08): it is a solid triangle now
 need   "$S/StatusBarService.java" 'tri\.lineTo\(w / 2f, h\)' 'status bar chevron is a solid triangle'
-need   "$S/StatusBarService.java" 'LayoutParams\(dp\(12\), dp\(6\)\)' 'status bar triangle fits the 20dp bar'
+need   "$S/StatusBarService.java" 'LayoutParams\(dp\(14\), dp\(7\)\)' 'status bar triangle fits the 20dp bar'
 # 2. Send to Kindle tile was only an instruction dialog
 forbid "$S/HomeActivity.java" 'inboxCell\(' 'Send to Kindle tile still on the home grid'
 need   "$S/HomeActivity.java" 'items\.size\(\) \+ 2' 'two pinned tiles (store, stats)'

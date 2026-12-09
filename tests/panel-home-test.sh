@@ -9,6 +9,6 @@ grep -q '"home".equals(id)) openHome(false)' $D/Panel.java || { echo "FAIL: home
 ids=$(grep -o 'QUICK_ID = {[^}]*}' $D/Panel.java | tr ',' '\n' | grep -c '"')
 names=$(grep -o 'QUICK_NAME = {[^}]*}' $D/Panel.java | tr ',' '\n' | grep -c '"')
 [ "$ids" = "$names" ] || { echo "FAIL: QUICK_ID ($ids) and QUICK_NAME ($names) differ"; fail=1; }
-grep -q '"lightf", "home" }' $D/Panel.java || { echo "FAIL: home not in QUICK_ID"; fail=1; }
+grep -q 'QUICK_ID = {.*"home"' $D/Panel.java || { echo "FAIL: home not in QUICK_ID"; fail=1; }
 [ $fail = 0 ] && echo "panel-home-test: ok"
 exit $fail
