@@ -194,6 +194,7 @@ sleep_wifi_off() {
     if type bat_charging >/dev/null 2>&1 && bat_charging; then return 0; fi
     if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 1 ] && type wifi_set >/dev/null 2>&1; then
         wifi_set 0 && touch "$W/wifi.sleepoff" && t "screensaver: wifi turned off for standby (SLEEP_WIFI_OFF=1)"
+        type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
     fi
     return 0
 }
@@ -208,11 +209,13 @@ sleep_wifi_restore() {
                 vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 1 >/dev/null 2>&1 || true
                 if type wifi_state >/dev/null 2>&1 && [ "$(wifi_state 2>/dev/null)" = 1 ]; then
                     rm -f "$W/wifi.sleepoff"
+                    type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
                     t "screensaver off: wifi restored"
                     exit 0
                 fi
             done
             rm -f "$W/wifi.sleepoff"
+            type status_write >/dev/null 2>&1 && status_write >/dev/null 2>&1 || true
             t "screensaver off: wifi restore retries finished"
         ) </dev/null >/dev/null 2>&1 3>&- &
     else

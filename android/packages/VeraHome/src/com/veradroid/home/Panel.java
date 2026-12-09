@@ -147,6 +147,18 @@ final class Panel {
     private String seenStatus = null;  // 上次画面板时 status + settings 的原文：没变就不再画一遍（墨水屏）
     private long lastLightSetAt = 0, lastWarmSetAt = 0, lastBtSetAt = 0, lastModeSetAt = 0, lastWifiSetAt = 0;
     private boolean offArmed;
+    private final Runnable liveSync = new Runnable() { @Override public void run() { if (showing) readStatus(); } };
+    private final Runnable guardRecheck = new Runnable() { @Override public void run() { if (showing) readStatus(); } };
+    private final Runnable statusReq = new Runnable() { @Override public void run() { if (showing) HostLink.cmd("status"); } };
+    private final Runnable statusReqLate = new Runnable() { @Override public void run() { if (showing) HostLink.cmd("status"); } };
+    private final CtlWatch.Listener statusWatch = new CtlWatch.Listener() {
+        @Override public void onCtl(String name) {
+            if ("status".equals(name)) {
+                handler.removeCallbacks(liveSync);
+                handler.post(liveSync);
+            }
+        }
+    };
 
     private static final String[] CONTRAST = { "1.0", "1.3", "1.6", "1.9", "2.2" };
     private static final String[] MODE_V = { "0", "1", "2" };
@@ -270,6 +282,7 @@ final class Panel {
         } else {
             frame.setVisibility(View.VISIBLE);
         }
+        CtlWatch.add(statusWatch);
         HostLink.cmd("status");   // 只是请宿主把状态文件写新（电量、亮度），不改任何设置
         handler.removeCallbacks(recheck);
         handler.postDelayed(recheck, 700);
@@ -281,7 +294,12 @@ final class Panel {
     private void finish() {
         if (!showing) return;
         showing = false;
+        CtlWatch.remove(statusWatch);
         handler.removeCallbacks(recheck);
+        handler.removeCallbacks(liveSync);
+        handler.removeCallbacks(guardRecheck);
+        handler.removeCallbacks(statusReq);
+        handler.removeCallbacks(statusReqLate);
         HostLink.epdHint(PANEL_HINT_MS, PANEL_HINT_PCT);
         frame.setVisibility(View.GONE);
         if (current != P_MAIN) show(P_MAIN);
@@ -289,6 +307,7 @@ final class Panel {
     }
 
     private void destroy() {
+        CtlWatch.remove(statusWatch);
         handler.removeCallbacksAndMessages(null);
         showing = false;
         if (attached) { try { wm.removeViewImmediate(frame); } catch (Throwable ignored) { } attached = false; }
@@ -303,7 +322,7 @@ final class Panel {
     private void hint(String s) { set(info, s); seenStatus = null; }
 
     /** 宿主 700 ms 内写回新的状态；只有内容真的变了才再画（一般不变）。 */
-    private final Runnable recheck = new Runnable() { @Override public void run() { readStatus(); } };
+    private final Runnable recheck = new Runnable() { @Override public void run() { if (showing) readStatus(); } };
 
     // ------------------------------------------------------------------ small widgets
 
@@ -598,7 +617,16 @@ final class Panel {
     }
 
     private void quickAction(String id) {
-        if ("wifi".equals(id)) { wifiOn = wifiOn == 1 ? 0 : 1; lastWifiSetAt = android.os.SystemClock.uptimeMillis(); HostLink.cmd("wifi " + wifiOn); paintToggles(); }
+        if ("wifi".equals(id)) {
+            wifiOn = wifiOn == 1 ? 0 : 1;
+            lastWifiSetAt = android.os.SystemClock.uptimeMillis();
+            HostLink.cmd("wifi " + wifiOn);
+            paintToggles();
+            handler.removeCallbacks(statusReq);
+            handler.removeCallbacks(statusReqLate);
+            handler.postDelayed(statusReq, 3200L);
+            handler.postDelayed(statusReqLate, 6000L);
+        }
         else if ("bt".equals(id)) toggleBt();
         else if ("invert".equals(id)) { invertOn = invertOn == 1 ? 0 : 1; HostLink.cmd("invert"); paintToggles(); }
         else if ("rotate".equals(id)) {
@@ -870,7 +898,8 @@ final class Panel {
         Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
         long nowMs = android.os.SystemClock.uptimeMillis();
         boolean guarded = (nowMs - lastLightSetAt <= 1500L) || (nowMs - lastWarmSetAt <= 1500L)
-            || (nowMs - lastBtSetAt <= 5000L) || (nowMs - lastModeSetAt <= 3000L);
+            || (nowMs - lastBtSetAt <= 5000L) || (nowMs - lastModeSetAt <= 3000L)
+            || (nowMs - lastWifiSetAt <= 3000L);
         Transfer xfer = Transfer.get(ctx);
         String key = new java.util.TreeMap<String, String>(st).toString() + new java.util.TreeMap<String, String>(cfg).toString()
             + "|" + xfer.running() + ":" + xfer.port() + ":" + xfer.pin();
@@ -918,6 +947,16 @@ final class Panel {
             int sl = HostLink.num(st, "sleep", 600), bi = 1;
             for (int i = 0; i < SLEEP_S.length; i++) if (Math.abs(SLEEP_S[i] - sl) < Math.abs(SLEEP_S[bi] - sl)) bi = i;
             sleep.select(bi);
+        }
+        if (guarded && showing) {
+            long guardWait = 0L;
+            if (nowMs - lastLightSetAt <= 1500L) guardWait = Math.max(guardWait, 1500L - (nowMs - lastLightSetAt));
+            if (nowMs - lastWarmSetAt <= 1500L) guardWait = Math.max(guardWait, 1500L - (nowMs - lastWarmSetAt));
+            if (nowMs - lastBtSetAt <= 5000L) guardWait = Math.max(guardWait, 5000L - (nowMs - lastBtSetAt));
+            if (nowMs - lastModeSetAt <= 3000L) guardWait = Math.max(guardWait, 3000L - (nowMs - lastModeSetAt));
+            if (nowMs - lastWifiSetAt <= 3000L) guardWait = Math.max(guardWait, 3000L - (nowMs - lastWifiSetAt));
+            handler.removeCallbacks(guardRecheck);
+            handler.postDelayed(guardRecheck, Math.max(200L, guardWait + 80L));
         }
     }
 

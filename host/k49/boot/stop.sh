@@ -139,7 +139,7 @@ rm -rf $W/wa.lock.* 2>/dev/null
 rm -f $W/netheal.pid $W/net.sig $W/net.last $W/net.fail $W/netheal.sig $W/netheal.again $W/resolv.new
 rm -rf $W/netheal.lock $W/unusable.since
 rm -f $W/fwd.id $W/fwd.ipt $W/fwd.port $W/epd.log $W/pid $W/unshare.pid $W/frozen $W/saver_frozen $W/saver_nofreeze $W/slirp.sock $W/slirp.log $W/resolv.conf $W/input.log $W/input.err
-rm -rf $W/appslim.lock $W/bgfz.lock $W/memfg.bg $W/memfg.bg.tmp* $W/memfg.frozen $W/memfg.frozen.tmp* $W/memfg.stopped $W/wifi.idle $W/idlefz $W/idlefz.t $W/exiting $W/exit.ack $W/alarmfix $W/appprof.pkg $W/bat.start $W/bw.released $W/docs.before $W/docs.missing $W/gestures $W/inject $W/lastinput $W/lasttouch $W/memfg.cur $W/poem $W/shutw.log $W/sleep.cur $W/sleep.ev.* $W/splash.* $W/tz.android $W/uiderr.lines $W/webview.mode
+rm -rf $W/appslim.lock $W/bgfz.lock $W/memfg.bg $W/memfg.bg.tmp* $W/memfg.frozen $W/memfg.frozen.tmp* $W/memfg.stopped $W/wifi.idle $W/idlefz $W/idlefz.t $W/exiting $W/exit.ack $W/alarmfix $W/appprof.pkg $W/bat.start $W/bw.released $W/docs.before $W/docs.missing $W/gestures $W/inject $W/lastinput $W/lasttouch $W/memfg.cur $W/poem $W/shutw.log $W/sleep.cur $W/sleep.ev.* $W/splash.* $W/tz.android $W/uiderr.lines $W/webview.mode $W/fl.max $W/status.noals
 [ -n "$SHUT" ] || rm -f $W/stop-shutdown.sh
 
 # chroot 模式（3.0 内核，没有命名空间）：容器进程不会随 init 一起消失，按根目录逐个杀；

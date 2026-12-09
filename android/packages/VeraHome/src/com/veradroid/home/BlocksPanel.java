@@ -90,6 +90,18 @@ final class BlocksPanel {
     private String rotMode = "0";
     private String panelName = "";
     private String seen;
+    private final Runnable liveSync = new Runnable() { @Override public void run() { if (showing) readStatus(); } };
+    private final Runnable guardRecheck = new Runnable() { @Override public void run() { if (showing) readStatus(); } };
+    private final Runnable statusReq = new Runnable() { @Override public void run() { if (showing) HostLink.cmd("status"); } };
+    private final Runnable statusReqLate = new Runnable() { @Override public void run() { if (showing) HostLink.cmd("status"); } };
+    private final CtlWatch.Listener statusWatch = new CtlWatch.Listener() {
+        @Override public void onCtl(String name) {
+            if ("status".equals(name)) {
+                handler.removeCallbacks(liveSync);
+                handler.post(liveSync);
+            }
+        }
+    };
 
     /** 最外层：返回键收起；点到面板以外、或者往上划，收起。 */
     private final class Root extends LinearLayout {
@@ -612,6 +624,10 @@ final class BlocksPanel {
             lastWifiSetAt = android.os.SystemClock.uptimeMillis();
             HostLink.cmd("wifi " + wifiOn);
             paintTiles();
+            handler.removeCallbacks(statusReq);
+            handler.removeCallbacks(statusReqLate);
+            handler.postDelayed(statusReq, 3200L);
+            handler.postDelayed(statusReqLate, 6000L);
         }
         else if ("bt".equals(id)) {
             btOn = btOn == 1 ? 0 : 1;
@@ -697,6 +713,7 @@ final class BlocksPanel {
             Perf.measure(root, "blocks panel (reused)");
             root.setVisibility(View.VISIBLE);
         }
+        CtlWatch.add(statusWatch);
         HostLink.cmd("status");   // 只请宿主把状态文件写新，不改设置
         handler.removeCallbacks(recheck);
         handler.postDelayed(recheck, 700);
@@ -709,7 +726,12 @@ final class BlocksPanel {
     private void finish() {
         if (!showing) return;
         showing = false;
+        CtlWatch.remove(statusWatch);
         handler.removeCallbacks(recheck);
+        handler.removeCallbacks(liveSync);
+        handler.removeCallbacks(guardRecheck);
+        handler.removeCallbacks(statusReq);
+        handler.removeCallbacks(statusReqLate);
         HostLink.epdHint(Panel.PANEL_HINT_MS, Panel.PANEL_HINT_PCT);
         root.setVisibility(View.GONE);
         // 下次打开面板时不再带着上次的结果
@@ -717,6 +739,7 @@ final class BlocksPanel {
     }
 
     private void destroy() {
+        CtlWatch.remove(statusWatch);
         handler.removeCallbacksAndMessages(null);
         showing = false;
         if (attached) { try { wm.removeViewImmediate(root); } catch (Throwable ignored) { } attached = false; }
@@ -779,6 +802,17 @@ final class BlocksPanel {
         rotMode = curRot;
         paintRotate();
         paintTiles();
+        if (guarded && showing) {
+            long guardWait = 0L;
+            if (nowMs - lastLightSetAt <= 1500L) guardWait = Math.max(guardWait, 1500L - (nowMs - lastLightSetAt));
+            if (nowMs - lastWarmSetAt <= 1500L) guardWait = Math.max(guardWait, 1500L - (nowMs - lastWarmSetAt));
+            if (nowMs - lastBtSetAt <= 5000L) guardWait = Math.max(guardWait, 5000L - (nowMs - lastBtSetAt));
+            if (nowMs - lastRefreshSetAt <= 3000L) guardWait = Math.max(guardWait, 3000L - (nowMs - lastRefreshSetAt));
+            if (nowMs - lastInvertSetAt <= 3000L) guardWait = Math.max(guardWait, 3000L - (nowMs - lastInvertSetAt));
+            if (nowMs - lastWifiSetAt <= 3000L) guardWait = Math.max(guardWait, 3000L - (nowMs - lastWifiSetAt));
+            handler.removeCallbacks(guardRecheck);
+            handler.postDelayed(guardRecheck, Math.max(200L, guardWait + 80L));
+        }
     }
 
     private void pickRotate(final int idx) {
