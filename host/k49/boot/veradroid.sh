@@ -290,6 +290,8 @@ if [ -n "$P" ] && kill -0 $P 2>/dev/null; then
         rm -f $X/ctl/sleep; ( epd_send FULL || { sleep 1; epd_send FULL; } ) &
         start_helpers
         type cpu_gov_tune >/dev/null 2>&1 && cpu_gov_tune
+        type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge
+        type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
         # 冻结期间 Kindle 上改了时区 / 12、24 小时制：告诉 Android（tz.sh，没变就什么都不做）
         ( sleep 3; tz_sync_live; time_format_apply ) </dev/null >>$LOG 2>&1 &
         type net_heal_kick >/dev/null 2>&1 && net_heal_kick thaw   # 冻着的时候 Kindle 的网络可能变了（network.sh）

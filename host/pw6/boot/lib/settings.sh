@@ -61,7 +61,7 @@ settings_defaults() {
     KFB_TURNHOLD=0         # 显示（按应用设）：翻页动画合并。整页变化的第一帧先不刷，等应用的动画帧停下这么多毫秒只刷最后一帧（文石“动画时间过滤”）；
                            # 没有动画的翻页也要多等这么久，所以只给自己有翻页动画的应用设。0 = 关
     BOOST_MS=350           # 触摸加速：手指按下时把 CPU 最低频率提到最高，最后一根手指离开后保持 350ms 覆盖翻页与点书。0 = 关
-    BOOST_KHZ=0            # 触摸加速提到的频率（kHz）；0 = 当前允许的最高频率
+    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）；auto = >1.2 GHz SoC 封顶 <=75% 最高频，<=1.2 GHz 取最高允许频率；0 = 最高允许频率
     IDLE_FREEZE=0          # 空闲冻结（默认关，docs/boox-host.md 实测省电有限且频繁冻解冻增加唤醒；需要可在设置里开 30/60 秒）：没人碰屏幕、画面也不变超过这么多秒就把 Android 冻住（lib/idle.sh）。0 = 关
     IDLE_WAKE=60           # 空闲冻结时每隔这么多秒解冻一次（闹钟、时钟、推送）
     IDLE_FREEZE_EXCLUDE=de.danoeh.antennapod,org.y20k.transistor,org.y20k.escapepod,com.github.ashutoshgngwr.noice,org.connectbot,com.termoneplus,com.gianlu.aria2app,org.secuso.privacyfriendlyintervaltimer,org.secuso.privacyfriendlyboardgameclock   # 音频/播客/白噪音/SSH/下载/棋钟应用在前台时默认不触发 30 秒空闲冻结
@@ -322,6 +322,7 @@ settings_apply() {
                 WEBVIEW=stock|WEBVIEW=alt|WEBVIEW=default) ;; WEBVIEW=*) continue ;;
                 KFB_SAVER_TRANS=0|KFB_SAVER_TRANS=1|KFB_SAVER_TRANS=default) ;; KFB_SAVER_TRANS=*) continue ;;
                 KFB_AUTO_ROTATE=0|KFB_AUTO_ROTATE=1|KFB_AUTO_ROTATE=default) ;; KFB_AUTO_ROTATE=*) continue ;;
+                BOOST_KHZ=auto|BOOST_KHZ=default) ;; BOOST_KHZ=*[!0-9]*) continue ;;
             esac
             printf '%s=%s\n' "$k" "$v" >> "$sfile.upd"
         done
@@ -400,6 +401,7 @@ settings_apply() {
     # 手势开关：输入程序每次触摸前看这个标记文件（先写手势，不被 ndc / 显示桥阻塞）
     if [ "$KFB_GESTURES" = 0 ]; then touch $W/nogestures; else rm -f $W/nogestures; fi
     gestures_write
+    type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
     # ANIM 必须先于 SET：显示桥收到 SET 会立刻重绘，若 ANIM 在后面，这次重绘仍用旧步数，
     # 下一条 P/D 又可能先碰到旧缓冲，导致“设置里选了 6 步，日志还是 12”。
     [ "${KFB_ANIM_MODE:-0}" != 0 ] && [ "${KFB_SWIPE:-1}" = 0 ] && KFB_SWIPE=2
@@ -470,6 +472,29 @@ dns_apply() {
     t "dns $DNS_MODE ($d1 $d2, netId=${nid:-100})"
 }
 
+_gw_boost_khz() {
+    case "${BOOST_KHZ:-auto}" in
+        auto) ;;
+        ''|*[!0-9]*) echo 0; return 0 ;;
+        *) echo "$BOOST_KHZ"; return 0 ;;
+    esac
+    _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
+    [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
+    _gb_max=
+    if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
+    elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
+    case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
+    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    _gb_cap=$((_gb_max * 75 / 100))
+    _gb_best=0
+    if [ -r "$_gb_dir/scaling_available_frequencies" ]; then
+        for _gb_f in $(cat "$_gb_dir/scaling_available_frequencies" 2>/dev/null); do
+            case "$_gb_f" in ''|*[!0-9]*) continue ;; esac
+            [ "$_gb_f" -le "$_gb_cap" ] && [ "$_gb_f" -gt "$_gb_best" ] && _gb_best=$_gb_f
+        done
+    fi
+    [ "$_gb_best" -gt 0 ] && echo "$_gb_best" || echo "$_gb_cap"
+}
 # 每个手势的开关写给 veradroid-input（--gconf）：它在每次触摸开始时看文件有没有变，变了就重读，立即生效
 gestures_write() {
     eb=${G_EDGE_BACK:-1}; [ "${KFB_EDGE_BACK:-1}" = 0 ] && eb=0   # 旧设置 KFB_EDGE_BACK=0 仍然有效
@@ -480,7 +505,7 @@ gestures_write() {
       echo "G_TAP=${G_TAP:-1}"; echo "G_TAP_KEY=${G_TAP_KEY:-voldown}"
       echo "G_EDGE_THIRDS=${G_EDGE_THIRDS:-1}"; echo "G_EB_L=${G_EB_L:-appopt}"; echo "G_EB_M=${G_EB_M:-home}"; echo "G_EB_R=${G_EB_R:-back}"
       echo "G_EB_HOLD=${G_EB_HOLD:-switch}"; echo "G_EB_HOLD_MS=${G_EB_HOLD_MS:-500}"
-      echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=${BOOST_KHZ:-0}"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
+      echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=$(_gw_boost_khz)"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
       echo "G_HINT=$([ "${GESTURE_HINT:-all}" = off ] && echo 0 || echo 1)"
       cs=; for c in TL:tl TR:tr BL:bl BR:br; do eval "a=\${G_${c%%:*}:-none}"; [ "$a" = none ] || cs="$cs${cs:+,}${c#*:}"; done
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android

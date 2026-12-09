@@ -334,6 +334,8 @@ zram_on() {
     overcommit_on
     heap_fix
     lmk_kernel_tune
+    cpu_boost_unwedge
+    ktch_boost_sync
     vm_tune_on
     ksm_on
     Z=/sys/block/zram0
@@ -372,6 +374,7 @@ zram_restore() {
     lmk_kernel_restore
     _had_pc=0; [ -f $W/vm.page-cluster.orig ] && _had_pc=1
     vm_tune_restore
+    ktch_boost_restore
     ksm_restore
     swapfile_off
     [ -f $W/zram.state ] || return 0
@@ -564,5 +567,57 @@ loopdio_restore() {
     [ -f $W/loopdio.base ] || return 0
     l=$(cat $W/loopdio.base); rm -f $W/loopdio.base
     [ -x "$VD/bin/vdloopdio" ] && loopdio_set $l 0 && t "loop dio: /mnt/base-us ($l) back to buffered"
+    return 0
+}
+
+SYS_BOOST_NODE=${SYS_BOOST_NODE:-/sys/power/lab126_system_boost}
+KTCH_DIR=${KTCH_DIR:-/proc/ktch}
+# Release stuck lab126_system_boost refcnt after boot/wake (e.g. MT8113 upstart leaves positive refcnt pinning max OPP).
+cpu_boost_unwedge() {
+    [ -w "$SYS_BOOST_NODE" ] || return 0
+    _cb_i=0; _cb_cleared=0; _cb_first=; _cb_prev=
+    while [ "$_cb_i" -lt 4 ]; do
+        _cb_v=
+        read -r _cb_v < "$SYS_BOOST_NODE" 2>/dev/null || break
+        _cb_cnt=${_cb_v##*[ =]}
+        case "$_cb_cnt" in ''|0|-*|*[!0-9]*) break ;; esac
+        [ "$_cb_v" != "$_cb_prev" ] || break
+        [ -n "$_cb_first" ] || _cb_first=$_cb_v
+        _cb_prev=$_cb_v
+        printf 'disable\n' > "$SYS_BOOST_NODE" 2>/dev/null || break
+        _cb_cleared=1
+        _cb_i=$((_cb_i + 1))
+    done
+    if [ "$_cb_cleared" = 1 ]; then
+        _cb_end=; read -r _cb_end < "$SYS_BOOST_NODE" 2>/dev/null || true
+        t "cpu: cleared stuck lab126_system_boost (${_cb_first} -> ${_cb_end:-0})"
+    fi
+    return 0
+}
+ktch_boost_sync() {
+    [ -w "$KTCH_DIR/tb_enable" ] || return 0
+    _kb_want_off=0
+    if [ "${BOOST_MS:-150}" = 0 ]; then
+        _kb_want_off=1
+    elif type input_cpufreq_arg >/dev/null 2>&1 && [ -n "$(input_cpufreq_arg 2>/dev/null)" ]; then
+        _kb_want_off=1
+    elif [ -n "${KTCH_CPUPOLICY:-}" ] && [ -w "$KTCH_CPUPOLICY/scaling_min_freq" ]; then
+        _kb_want_off=1
+    fi
+    if [ "$_kb_want_off" = 1 ]; then
+        _kb_cur=; read -r _kb_cur < "$KTCH_DIR/tb_enable" 2>/dev/null || return 0
+        [ -f "$W/ktch_tb.orig" ] || printf '%s\n' "$_kb_cur" > "$W/ktch_tb.orig" 2>/dev/null || true
+        if [ "$_kb_cur" != 0 ] && printf '0\n' > "$KTCH_DIR/tb_enable" 2>/dev/null; then
+            t "cpu: ktch tb_enable -> 0 (was $_kb_cur, BOOST_MS=${BOOST_MS:-150})"
+        fi
+    else
+        ktch_boost_restore
+    fi
+    return 0
+}
+ktch_boost_restore() {
+    [ -f "$W/ktch_tb.orig" ] || return 0
+    [ -w "$KTCH_DIR/tb_enable" ] && cat "$W/ktch_tb.orig" > "$KTCH_DIR/tb_enable" 2>/dev/null || true
+    rm -f "$W/ktch_tb.orig"
     return 0
 }

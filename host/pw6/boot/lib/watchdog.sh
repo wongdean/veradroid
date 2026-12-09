@@ -172,6 +172,7 @@ do_exit() {
         if android_freeze; then
             touch $W/frozen
             cpu_gov_restore 2>/dev/null || true   # android_freeze 切到 powersave 是给屏保用的；回到 Kindle 界面要恢复原来的调速器
+            type ktch_boost_restore >/dev/null 2>&1 && ktch_boost_restore 2>/dev/null || true
             input_release
             wifi_ps_restore 2>/dev/null || true   # 回到 Kindle：Wi-Fi 省电交还 Kindle（WIFI_PS=off / auto 临时关掉的）
             wifi_restore_iface 2>/dev/null || true   # 回到 Kindle：清除 disableInterfaces.wifi=(1)，避免原生 Kindle Wi-Fi 失效
@@ -480,6 +481,8 @@ watchdog() {
             type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
             # 清单里的应用装了 / 更新了（应用自己更新也算）：按新版本的清单再做一遍瘦身（appslim.sh）
             type appslim_tick >/dev/null 2>&1 && appslim_tick
+            type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge
+            type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
             # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
             # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。pid 变了就重新设一次。
             ss=$(pidof system_server 2>/dev/null); ss=${ss%% *}

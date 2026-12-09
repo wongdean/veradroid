@@ -304,6 +304,8 @@ sleep_apply_body() {
     active)
         type cpu_gov_restore >/dev/null 2>&1 && cpu_gov_restore 2>/dev/null || true
         type cpu_gov_tune >/dev/null 2>&1 && cpu_gov_tune 2>/dev/null || true
+        type cpu_boost_unwedge >/dev/null 2>&1 && cpu_boost_unwedge 2>/dev/null || true
+        type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync 2>/dev/null || true
         echo active > $W/sleep.cur
         if [ "$cur" != saver ] && [ ! -f $W/saver_frozen ] && [ ! -f $W/saver_nofreeze ] && [ ! -f $X/ctl/sleep ] && [ "$(freezer_state)" = THAWED ]; then
             return 0
