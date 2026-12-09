@@ -49,13 +49,13 @@ idle_freeze() {
     done
     if [ ! -f $W/idlefz ]; then             # 冻结的同时手指落下：veradroid-input 已经拿走标记，这次不冻
         echo THAWED > $FZ/freezer.state 2>/dev/null
-        net_resume
+        [ -f $W/net.offline ] || net_resume
         return 0
     fi
     if [ "$(freezer_state)" != FROZEN ]; then
         rm -f $W/idlefz
         echo THAWED > $FZ/freezer.state 2>/dev/null
-        net_resume
+        [ -f $W/net.offline ] || net_resume
         return 1
     fi
     net_pause
@@ -67,7 +67,7 @@ idle_freeze() {
 idle_unfreeze() {   # 看门狗自己解冻（定时唤醒 / 条件不满足了）
     rm -f $W/idlefz
     echo THAWED > $FZ/freezer.state 2>/dev/null
-    net_resume
+    [ -f $W/net.offline ] || net_resume
 }
 idle_tick() {
     [ -f $X/ctl/sleep ] && { rm -f $W/idlefz; return 0; }

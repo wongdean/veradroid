@@ -82,7 +82,7 @@ android_thaw() {
     rm -f $W/idlefz
     vinput_reset thaw
     cpu_gov_restore 2>/dev/null || true
-    net_resume
+    [ -f $W/net.offline ] || net_resume
     freezer_setup || return 1
     if fz_signal; then
         kill -CONT $(ns_pids) 2>/dev/null

@@ -343,6 +343,7 @@ sleep_apply_body() {
         # 唤醒后确保 cmd_listen 与 VeraHome HostService 存活，避免长休眠后顶部下拉面板无响应
         ( sleep 2; [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ] && vd_timeout 8 adb_sh 'am startservice com.veradroid.home/.HostService' >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 3>&- &
         # 休眠期间 Wi-Fi 断过、重连（可能换了地址 / DNS）：等 Kindle 连上后从 Android 里查一次，不通就修（network.sh）
+        if [ -r /proc/uptime ]; then read -r _sw_wu _ < /proc/uptime 2>/dev/null; echo "${_sw_wu%%.*}" > $W/sleep.wake_up; fi
         sleep_wifi_restore
         type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&-
         # 休眠期间 BLE 翻页器可能被 Kindle 断链：唤醒后后台尝试 ensureBTconnection 重连上次已连设备
