@@ -186,6 +186,7 @@ static void logf_(const char *fmt, ...)
     va_end(ap); fclose(f);
 }
 
+static void sensor_sync(void);
 static long long gconf_sig = -2;   /* long long: on 32-bit ARM tv_sec*1000 overflowed long -> looked like a stat failure -> file never parsed */
 static void gconf_load(void)
 {
@@ -257,7 +258,7 @@ static void gconf_load(void)
         }
         fclose(f);
     }
-    if (started) set_rt(RT_GCONF >= 0 ? RT_GCONF : RT_PRIO, "veradroid-input");   /* gconf RT= switches it live */
+    if (started) { set_rt(RT_GCONF >= 0 ? RT_GCONF : RT_PRIO, "veradroid-input"); sensor_sync(); }   /* gconf RT= & sensor toggles switch live */
     if (EDGE_BASE > 0) {   /* low: narrower strip, longer swipe; high: wider strip, shorter swipe */
         static const int strip_pct[3] = { 67, 100, 140 }, swipe_pct[3] = { 150, 100, 60 };
         EDGE = EDGE_BASE * strip_pct[G_EDGE_SENS] / 100;
@@ -1834,11 +1835,44 @@ static void tap_read(void)
     }
 }
 
-static void ptkeys_drain(void)
+static void fd_drain_ev(int fd)
 {
-    if (ptfd < 0) return;
+    if (fd < 0) return;
     struct input_event ev;
-    while (read(ptfd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) { }
+    while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) { }
+}
+
+static int prev_tap_on = -1, prev_accel_on = -1, accel_err_logged = 0;
+/* Gate idle kernel sensor wakeups by live G_TAP / G_AUTO_ROTATE / paused state. */
+static void sensor_sync(void)
+{
+    int tap_on = (tapfd >= 0 && !paused && G_TAP) ? 1 : 0;
+    if (tap_on && prev_tap_on == 0) fd_drain_ev(tapfd);
+    prev_tap_on = tap_on;
+
+    int accel_want = (ACCELDEV && ACCELDEV[0] && !paused && G_AUTO_ROTATE) ? 1 : 0;
+    if (accel_want) {
+        if (accelfd < 0) {
+            accelfd = open(ACCELDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (accelfd < 0 && !accel_err_logged) {
+                fprintf(stderr, "accel %s: %s\n", ACCELDEV, strerror(errno));
+                accel_err_logged = 1;
+            } else if (accelfd >= 0) {
+                accel_err_logged = 0;
+                logf_("accel: %s mode=%s", ACCELDEV, ACCEL_LEGACY ? "legacy" : "modern");
+            }
+        } else if (prev_accel_on == 0) {
+            fd_drain_ev(accelfd);
+        }
+    } else {
+        accel_pending_rot = -1;
+        accel_due_ms = 0;
+        if (accelfd >= 0 && ACCELDEV && !strncmp(ACCELDEV, "/dev/", 5)) {
+            close(accelfd);
+            accelfd = -1;
+        }
+    }
+    prev_accel_on = (accelfd >= 0 && accel_want) ? 1 : 0;
 }
 
 /* physical page-turn keys (--ptkeys: gpio-keys / fsr_keypad, VD-025):
@@ -1913,7 +1947,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ptkeys") && i + 1 < argc) PTDEV = argv[++i];
         else if (!strcmp(argv[i], "--ptmap") && i + 1 < argc) PT_MAP_CLI = ptmap_parse(argv[++i]);
         else if (!strcmp(argv[i], "--ptswap") && i + 1 < argc) PT_SWAP_CLI = atoi(argv[++i]) != 0;
-        else if (!strcmp(argv[i], "--accel") && i + 1 < argc) ACCELDEV = argv[++i];
+        else if (!strcmp(argv[i], "--accel") && i + 1 < argc) { ACCELDEV = argv[++i]; if (ACCELDEV[0]) G_AUTO_ROTATE = 1; }
         else if (!strcmp(argv[i], "--accel-mode") && i + 1 < argc) ACCEL_LEGACY = !strcmp(argv[++i], "legacy");
         else if (!strcmp(argv[i], "--epd-fifo") && i + 1 < argc) EPDF = argv[++i];
         else if (!strcmp(argv[i], "--rt") && i + 1 < argc) RT_PRIO = atoi(argv[++i]);
@@ -1981,7 +2015,7 @@ int main(int argc, char **argv)
         else if (ioctl(ptfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB ptkeys");
         else logf_("ptkeys: %s map=%d swap=%d", PTDEV, PT_MAP_CLI, PT_SWAP_CLI);
     }
-    if (ACCELDEV && ACCELDEV[0]) {
+    if (ACCELDEV && ACCELDEV[0] && strncmp(ACCELDEV, "/dev/", 5) != 0) {
         accelfd = open(ACCELDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (accelfd < 0) fprintf(stderr, "accel %s: %s\n", ACCELDEV, strerror(errno));
         else logf_("accel: %s mode=%s", ACCELDEV, ACCEL_LEGACY ? "legacy" : "modern");
@@ -2001,6 +2035,7 @@ int main(int argc, char **argv)
     if (INJECT) { mkfifo(INJECT, 0600); ifd = open(INJECT, O_RDWR | O_NONBLOCK | O_CLOEXEC); }
     touch_ts_init();
     gconf_load();
+    sensor_sync();
     logf_("started: dev=%s %dx%d edge=%d window=%dms corner=%d/%dms gestures=%d", dev, W, H, EDGE, WINDOW_MS, CORNER, CORNER_MS, GESTURES);
     if (src_proto != PROTO_B) logf_("source is %s: converted to slots", src_proto == PROTO_A ? "multitouch protocol A" : "single touch");
     if (ROT_ON) logf_("rotate %d: panel %dx%d (visible width %d) -> logical %dx%d", ROT, PW, PH, VW, W, H);
@@ -2017,12 +2052,12 @@ int main(int argc, char **argv)
             dz_on = 0;
             accel_pending_rot = -1;
             accel_due_ms = 0;
-            if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); if (ptfd >= 0) ioctl(ptfd, EVIOCGRAB, 0); paused = 1; md = IDLE; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
+            if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); if (ptfd >= 0) ioctl(ptfd, EVIOCGRAB, 0); paused = 1; sensor_sync(); md = IDLE; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
         }
         if (want_grab) {
             want_grab = 0;
             if (paused) {
-                ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); if (ptfd >= 0) { ioctl(ptfd, EVIOCGRAB, 1); ptkeys_drain(); } paused = 0; md = IDLE; prev_any = 0; scroll_sent = 0; dz_on = 0; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0;
+                ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); if (ptfd >= 0) { ioctl(ptfd, EVIOCGRAB, 1); fd_drain_ev(ptfd); } paused = 0; gconf_load(); sensor_sync(); md = IDLE; prev_any = 0; scroll_sent = 0; dz_on = 0; nheld = 0; nf = 0; memset(sl, 0, sizeof(sl)); memset(as_, 0, sizeof(as_)); st_btn = 0;
                 struct input_absinfo ai;
                 if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) hw_slot = cur_slot = ai.value;
                 release_android(1, "grabbed again");
@@ -2033,7 +2068,10 @@ int main(int argc, char **argv)
         if (boost_until && now_t >= boost_until) boost_end();
         else if (boost_on && !boost_until && boost_t0 && now_t - boost_t0 >= BOOST_HOLD_MAX_MS) boost_end();
         accel_check_due(now_t);
-        struct pollfd pf[5] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 }, { accelfd, POLLIN, 0 }, { ptfd, POLLIN, 0 } };
+        int tap_poll = (tapfd >= 0 && !paused && G_TAP) ? tapfd : -1;
+        int accel_poll = (accelfd >= 0 && !paused && G_AUTO_ROTATE) ? accelfd : -1;
+        int pt_poll = !paused ? ptfd : -1;
+        struct pollfd pf[5] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tap_poll, POLLIN, 0 }, { accel_poll, POLLIN, 0 }, { pt_poll, POLLIN, 0 } };
         /* Exact deadline poll timeout: avoids 100 Hz wakeups during touch hold and removes up to 10 ms jitter on WINDOW_MS / EDGE_HOLD_MS */
         int pto = -1;
         long long dl = -1;
@@ -2056,15 +2094,15 @@ int main(int argc, char **argv)
         else if (boost_on && boost_t0) { long long left = (boost_t0 + BOOST_HOLD_MAX_MS) - now_t; if (left < 1) left = 1; if (pto < 0 || left < pto) pto = (int)left; }
         if (accel_pending_rot >= 0 && accel_due_ms > 0) { long long left = accel_due_ms - now_t; if (left < 1) left = 1; if (pto < 0 || left < pto) pto = (int)left; }
         int pr = poll(pf, 5, pto);   /* a negative fd is skipped by poll */
-        if (pr > 0 && ptfd >= 0 && (pf[4].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (pr > 0 && pt_poll >= 0 && (pf[4].revents & (POLLIN | POLLERR | POLLHUP))) {
             ptkeys_read();
-            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) && !(accelfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
+            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tap_poll >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) && !(accel_poll >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
         }
-        if (pr > 0 && accelfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (pr > 0 && accel_poll >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP))) {
             accel_read();
-            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
+            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tap_poll >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP)))) continue;
         }
-        if (pr > 0 && tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (pr > 0 && tap_poll >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) {
             tap_read();
             if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN))) continue;
         }
