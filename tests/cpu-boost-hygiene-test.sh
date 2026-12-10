@@ -24,7 +24,7 @@ done
 
 # 2. Functional tests on all 3 hosts' memory.sh & settings.sh
 for h in pw6 k49 legacy; do
-    rm -rf "$T/s"; mkdir -p "$T/s/w" "$T/s/x/ctl" "$T/s/sys" "$T/s/ktch" "$T/s/cpu" "$T/s/policy"
+    rm -rf "$T/s"; mkdir -p "$T/s/w" "$T/s/x/ctl" "$T/s/sys" "$T/s/ktch" "$T/s/cpu" "$T/s/policy" "$T/s/cpus/cpu0" "$T/s/cpus/cpu1" "$T/s/cpus1/cpu0"
     echo pw6 > "$T/s/sys/model"
     : > "$T/s/sys/settings.conf"
     echo 1 > "$T/s/ktch/tb_enable"
@@ -35,6 +35,7 @@ for h in pw6 k49 legacy; do
 
     W="$T/s/w" X="$T/s/x" SYS="$T/s/sys" VD="$T/s" \
     SYS_BOOST_NODE="$T/s/boost" KTCH_DIR="$T/s/ktch" KTCH_CPUPOLICY="$T/s/policy" CPUFREQ_SYS="$T/s/cpu" \
+    CPU_SYS_DIR="$T/s/cpus" CPU_SYS_1="$T/s/cpus1" \
     sh -c '
         t() { :; }; lowmem_ram() { return 1; }; lowmem() { return 1; }; kindle_ui_mode() { echo keep; }; rot_deg() { echo 0; }
         . host/'"$h"'/boot/lib/memory.sh 2>/dev/null
@@ -79,15 +80,20 @@ for h in pw6 k49 legacy; do
         [ "$(cat "$KTCH_DIR/tb_enable")" = "1" ] || exit 21
         [ ! -e "$W/ktch_tb.orig" ] || exit 22
 
-        # _gw_boost_khz auto -> 75% quantized (2000000 -> 1500000)
+        # _gw_boost_khz auto -> 75% quantized on >=2-core >1.5GHz (2000000 -> 1500000)
         r=$(BOOST_KHZ=auto _gw_boost_khz)
         [ "$r" = "1500000" ] || exit 23
+
+        # _gw_boost_khz auto on single-core 2.0GHz -> 0 (keep full boost on 1-core SoCs)
+        [ "$(CPU_SYS_DIR="$CPU_SYS_1" BOOST_KHZ=auto _gw_boost_khz)" = "0" ] || exit 34
 
         # _gw_boost_khz default -> 0; explicit -> passthrough
         [ "$(BOOST_KHZ=default _gw_boost_khz)" = "0" ] || exit 24
         [ "$(BOOST_KHZ=1200000 _gw_boost_khz)" = "1200000" ] || exit 25
 
-        # _gw_boost_khz auto on <= 1.2GHz SoC -> 0
+        # _gw_boost_khz auto on <= 1.5GHz multi-core SoC -> 0
+        echo "1500000" > "$CPUFREQ_SYS/cpuinfo_max_freq"
+        [ "$(BOOST_KHZ=auto _gw_boost_khz)" = "0" ] || exit 35
         echo "1000000" > "$CPUFREQ_SYS/cpuinfo_max_freq"
         [ "$(BOOST_KHZ=auto _gw_boost_khz)" = "0" ] || exit 26
 

@@ -61,7 +61,7 @@ settings_defaults() {
     KFB_TURNHOLD=0         # 显示（按应用设）：翻页动画合并。整页变化的第一帧先不刷，等应用的动画帧停下这么多毫秒只刷最后一帧（文石“动画时间过滤”）；
                            # 没有动画的翻页也要多等这么久，所以只给自己有翻页动画的应用设。0 = 关
     BOOST_MS=350           # 触摸加速：手指按下时把 CPU 最低频率提到最高，最后一根手指离开后保持 350ms 覆盖翻页与点书。0 = 关
-    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）；auto = >1.2 GHz SoC 封顶 <=75% 最高频，<=1.2 GHz 取最高允许频率；0 = 最高允许频率
+    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）；auto = 多核(>=2核)且 >1.5 GHz SoC 封顶 <=75% 最高频，其余取最高允许频率；0 = 最高允许频率
     IDLE_FREEZE=0          # 空闲冻结（默认关，docs/boox-host.md 实测省电有限且频繁冻解冻增加唤醒；需要可在设置里开 30/60 秒）：没人碰屏幕、画面也不变超过这么多秒就把 Android 冻住（lib/idle.sh）。0 = 关
     IDLE_WAKE=60           # 空闲冻结时每隔这么多秒解冻一次（闹钟、时钟、推送）
     IDLE_FREEZE_EXCLUDE=de.danoeh.antennapod,org.y20k.transistor,org.y20k.escapepod,com.github.ashutoshgngwr.noice,org.connectbot,com.termoneplus,com.gianlu.aria2app,org.secuso.privacyfriendlyintervaltimer,org.secuso.privacyfriendlyboardgameclock   # 音频/播客/白噪音/SSH/下载/棋钟应用在前台时默认不触发 30 秒空闲冻结
@@ -478,13 +478,26 @@ _gw_boost_khz() {
         ''|*[!0-9]*) echo 0; return 0 ;;
         *) echo "$BOOST_KHZ"; return 0 ;;
     esac
+    _gb_sys=${CPU_SYS_DIR:-/sys/devices/system/cpu}
+    _gb_ncpu=0
+    for _gb_c in "$_gb_sys"/cpu[0-9]*; do
+        [ -d "$_gb_c" ] || continue
+        case "${_gb_c##*/cpu}" in ''|*[!0-9]*) continue ;; esac
+        _gb_ncpu=$((_gb_ncpu + 1))
+    done
+    if [ "$_gb_ncpu" -eq 0 ] && [ -r /proc/cpuinfo ]; then
+        while read -r _gb_k _; do
+            [ "$_gb_k" = processor ] && _gb_ncpu=$((_gb_ncpu + 1))
+        done < /proc/cpuinfo 2>/dev/null
+    fi
+    [ "$_gb_ncpu" -ge 2 ] 2>/dev/null || { echo 0; return 0; }
     _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
     [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
     _gb_max=
     if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
     elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
     case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
-    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    [ "$_gb_max" -le 1500000 ] 2>/dev/null && { echo 0; return 0; }
     _gb_cap=$((_gb_max * 75 / 100))
     _gb_best=0
     if [ -r "$_gb_dir/scaling_available_frequencies" ]; then

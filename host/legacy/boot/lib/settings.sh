@@ -52,7 +52,7 @@ settings_defaults() {
     G_TL=none; G_TR=none; G_BL=kindle; G_BR=none   # 四角长按的动作。左下角默认“回到 Kindle”（2026-11-14 起：Android / 应用卡住时总有一个宿主手势能出去，
                            # 手势提示的“没有响应”会说这个）；其余默认不做（握机器时大拇指压在角上 2 秒容易误触发）。只有配了动作的角才吞掉长按（G_CORNERS）
     BOOST_MS=350           # 触摸加速：手指按下时把 CPU 最低频率提到最高，最后一根手指离开后保持 350ms 覆盖翻页与点书。0 = 关
-    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）；auto = >1.2 GHz SoC 封顶 <=75% 最高频，<=1.2 GHz 取最高允许频率；0 = 最高允许频率
+    BOOST_KHZ=auto         # 触摸加速提到的频率（kHz）；auto = 多核(>=2核)且 >1.5 GHz SoC 封顶 <=75% 最高频，其余取最高允许频率；0 = 最高允许频率
     KFB_SCROLLDELAY=500    # 触摸滚动（docs/legacy-perf.md）：手指拖动时每帧立刻用最快的波形刷、面板一刷完就刷最新的一帧（跟手）；
                            # 停下这么多毫秒后把拖动过的区域整块补刷一次（16 级灰、不闪）。0 = 关（回到以前：合并中间帧、按大小选波形）
     KFB_SCROLLSTYLE=1      # 1 拖动时跟手快刷；2 拖动时不刷，停下后刷一次（按应用设）
@@ -519,13 +519,26 @@ _gw_boost_khz() {
         ''|*[!0-9]*) echo 0; return 0 ;;
         *) echo "$BOOST_KHZ"; return 0 ;;
     esac
+    _gb_sys=${CPU_SYS_DIR:-/sys/devices/system/cpu}
+    _gb_ncpu=0
+    for _gb_c in "$_gb_sys"/cpu[0-9]*; do
+        [ -d "$_gb_c" ] || continue
+        case "${_gb_c##*/cpu}" in ''|*[!0-9]*) continue ;; esac
+        _gb_ncpu=$((_gb_ncpu + 1))
+    done
+    if [ "$_gb_ncpu" -eq 0 ] && [ -r /proc/cpuinfo ]; then
+        while read -r _gb_k _; do
+            [ "$_gb_k" = processor ] && _gb_ncpu=$((_gb_ncpu + 1))
+        done < /proc/cpuinfo 2>/dev/null
+    fi
+    [ "$_gb_ncpu" -ge 2 ] 2>/dev/null || { echo 0; return 0; }
     _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
     [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
     _gb_max=
     if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
     elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
     case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
-    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    [ "$_gb_max" -le 1500000 ] 2>/dev/null && { echo 0; return 0; }
     _gb_cap=$((_gb_max * 75 / 100))
     _gb_best=0
     if [ -r "$_gb_dir/scaling_available_frequencies" ]; then
