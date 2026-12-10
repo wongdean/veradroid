@@ -430,6 +430,16 @@ def main():
     r, txt = b.refreshes(m)
     check(len(r) == 1 and r[0]['h'] >= 400 and 'bpp=4 px0=40,165,165,255' in txt,
           f'Colorsoft pure-chroma diff (equal luma) detected and pushed as 32bpp RGBA ({r})')
+    # Both colors below have Y8=127. No DU refresh is needed, but settling must still restore the new chroma.
+    m = b.mark(); b.send('SCROLL 1')
+    with open(b.shm, 'r+b') as f:
+        f.seek(200 * W * 4); f.write(bytes([220, 88, 88, 255]) * W * 400)
+    b.send('P 0 200 600'); time.sleep(0.25)
+    check(not b.refreshes(m)[0], 'Colorsoft scroll skips equal-luma DU refresh')
+    b.send('SCROLL 0'); time.sleep(0.9)
+    r, txt = b.refreshes(m)
+    check(len(r) == 1 and 'scroll cleanup' in txt and 'bpp=4 px0=220,88,88,255' in txt,
+          'Colorsoft scroll restores equal-luma chroma at settle')
     # Vivid mode (COLOR 2) boosts saturation around luma
     m = b.mark(); b.send('COLOR 2'); time.sleep(0.6)
     r, txt = b.refreshes(m)

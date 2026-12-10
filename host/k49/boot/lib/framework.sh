@@ -57,6 +57,47 @@ fw_services() {
     fi
     return 0
 }
+# 回到 Kindle 以后让 Kindle 的索引服务（scanner）认识 Android 运行期间 documents 里的变化（QQ 群 / 官网 #146 #147）。
+# 暂停 Kindle 界面时在内存里记一个时间标记和文件清单（fw_docs_mark）；回来时只对新增 / 改过的文件逐个 reScanFile。
+fw_docs_mark() {
+    rm -f $W/docs.list $W/docs.list.t
+    : > $W/docs.mark 2>/dev/null || return 0
+    ( cd /mnt/base-us 2>/dev/null && find documents -type f 2>/dev/null | grep -v -e '\.sdr/' -e '/\.' > $W/docs.list.t && mv -f $W/docs.list.t $W/docs.list ) </dev/null >/dev/null 2>&1 &
+    return 0
+}
+fw_docs_rescan() { # W dm0 dm1（回来以后脱离出来的那个子 shell 里跑）
+    fdr_w=$1; fdr_full=
+    if [ ! -f "$fdr_w/docs.mark" ]; then
+        [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ] && fdr_full="no mark to compare with"
+    else
+        ( cd /mnt/base-us 2>/dev/null && find documents -type f -newer "$fdr_w/docs.mark" 2>/dev/null ) | grep -v -e '\.sdr/' -e '/\.' -e '\.part$' -e '\.partial$' -e '\.tmp$' > "$fdr_w/docs.new" 2>/dev/null
+        fdr_n=0; fdr_c=0; fdr_gone=0
+        while IFS= read -r fdr_f; do
+            fw_is_crash_dump "${fdr_f##*/}" && { fdr_c=$((fdr_c + 1)); continue; }
+            fdr_n=$((fdr_n + 1))
+        done < "$fdr_w/docs.new"
+        if [ -s "$fdr_w/docs.list" ]; then
+            while IFS= read -r fdr_f; do [ -e "/mnt/base-us/$fdr_f" ] || { fdr_gone=1; break; }; done < "$fdr_w/docs.list"
+        fi
+        # 目录变了却没找到新文件：vfat 的修改时间只精确到 2 秒，刚暂停那一刻写进来的文件可能比标记“旧”，宁可整库重扫
+        [ -z "$fdr_full" ] && [ "$fdr_n" = 0 ] && [ "$fdr_c" = 0 ] && [ -n "$2" ] && [ -n "$3" ] && [ "$2" != "$3" ] && fdr_full="library changed, nothing new found"
+        [ "$fdr_gone" = 1 ] && fdr_full="files were removed"
+        [ "$fdr_n" -gt 30 ] && fdr_full="$fdr_n files changed"
+        if [ -z "$fdr_full" ] && [ "$fdr_n" -gt 0 ]; then
+            while IFS= read -r fdr_f; do
+                fw_is_crash_dump "${fdr_f##*/}" && continue
+                lipc-set-prop com.lab126.scanner reScanFile "/mnt/us/$fdr_f" 2>/dev/null
+            done < "$fdr_w/docs.new"
+            t "fw: asked the Kindle indexer to look at $fdr_n new / changed file(s) in documents"
+        fi
+    fi
+    if [ -n "$fdr_full" ]; then
+        lipc-set-prop com.lab126.scanner doFullScan 1 2>/dev/null
+        t "fw: full library rescan ($fdr_full)"
+    fi
+    rm -f "$fdr_w/docs.mark" "$fdr_w/docs.list" "$fdr_w/docs.list.t" "$fdr_w/docs.new"
+    return 0
+}
 # 当前在跑的 upstart 任务名（一行一个）
 fw_running() { initctl list 2>/dev/null | awk '$2 ~ /^start\// {print $1}'; }
 
@@ -248,6 +289,7 @@ framework_stop() {
     # pillow、awesome、触摸都停着却没人恢复。
     : > $FWD/stopped; rm -f $FWD/stopdone; touch $FWD/paused
     stat -c %Y /mnt/base-us/documents > $W/docs.mtime 2>/dev/null      # 回到 Kindle 时用来判断书库目录有没有变过
+    fw_docs_mark                                                          # 回来时只重扫变过的文件（fw_docs_rescan）
     echo "|/bin/true" > /proc/sys/kernel/core_pattern
     t "fw: screen saved"
     # 书库程序要停的时候（低内存模式、KINDLE_UI=stop）：先把它停掉，再关 pillow、冻 awesome / volumd。它退出时要和这两个打交道，
@@ -526,7 +568,7 @@ framework_start() {
         rm -f $W/usb.switched
         t "fw: usb switch active, skipping delayed post-resume tasks"
     else
-        ( cd / && setsid sh -c 'sleep 10; [ -f "$1/usb.switched" ] && exit 0; [ -d /mnt/base-us/documents ] || exit 0; W=$1; VD=$2; SYS=$3; dm0=$4; dm1=$5; t() { :; }; [ -f "$VD/boot/lib/framework.sh" ] && . "$VD/boot/lib/framework.sh" && { launcher_ensure; fw_tidy_crash; }; if [ -n "$dm0" ] && [ -n "$dm1" ] && [ "$dm0" != "$dm1" ]; then lipc-set-prop com.lab126.scanner doFullScan 1 2>/dev/null; fi' _ "$W" "$VD" "$SYS" "$dm0" "$dm1" </dev/null >/dev/null 2>&1 & )
+        ( cd / && setsid sh -c 'sleep 10; [ -f "$1/usb.switched" ] && exit 0; [ -d /mnt/base-us/documents ] || exit 0; W=$1; VD=$2; SYS=$3; dm0=$4; dm1=$5; t() { echo "[$(date +%H:%M:%S)] $*" >> "$W/fw-after.log" 2>/dev/null; }; [ -f "$VD/boot/lib/framework.sh" ] && . "$VD/boot/lib/framework.sh" && { launcher_ensure; fw_tidy_crash; }; if type fw_docs_rescan >/dev/null 2>&1; then fw_docs_rescan "$W" "$dm0" "$dm1"; elif [ -n "$dm0" ] && [ -n "$dm1" ] && [ "$dm0" != "$dm1" ]; then lipc-set-prop com.lab126.scanner doFullScan 1 2>/dev/null; fi' _ "$W" "$VD" "$SYS" "$dm0" "$dm1" </dev/null >/dev/null 2>&1 & )
     fi
     t "kindle ui resumed"
 }

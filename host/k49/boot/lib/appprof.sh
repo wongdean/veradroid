@@ -69,6 +69,17 @@ appprof_spec() {
         END { if (s != "-") print s }' $X/appprof 2>/dev/null
 }
 
+# 内置推荐里这个包的那一行（精确匹配优先，否则最长的前缀行）；没有就输出空
+appprof_builtin_spec() {
+    [ -f "$VD/boot/appprofiles.conf" ] || return 0
+    awk -v p="$1" '
+        /^[ \t]*(#|$)/ { next }
+        { sub(/[ \t]*#.*/, "") }
+        $1 == p { s = $2; exact = 1; exit }
+        $1 ~ /\*$/ { pre = substr($1, 1, length($1) - 1); if (index(p, pre) == 1 && length(pre) > best) { best = length(pre); s = $2 } }
+        END { if (s != "-") print s }' "$VD/boot/appprofiles.conf" 2>/dev/null
+}
+
 # 这个包生效的那一行来自哪里：b 内置 / u、ub 用户的 / 空 = 没有（前缀行都是内置的）
 appprof_src() {
     awk -v p="$1" '
@@ -94,12 +105,20 @@ appprof_fg() {
     ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
     ap_new=$(appprof_lines "$ap_spec" | grep -v '^KEEPALIVE=\|^BGSTOP=\|^OEC_\|^SLIM=')
     # 用户在全局里明确设过刷新模式 / 全刷周期 / 画面参数（settings.conf 里有对应键）：内置推荐（b）不能盖掉用户的全局设置！
-    # 用户自己给这个应用单独存的设置（u / ub）照旧优先。
-    if [ -n "$ap_new" ] && [ "$(appprof_src "$ap_pkg")" = b ]; then
-        for _gk in KFB_FLASH KFB_SMOOTH KFB_CONTRAST KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_HOLD KFB_REAGL_MIN; do
-            if grep -q "^${_gk}=" "$SYS/settings.conf" 2>/dev/null; then
-                ap_new=$(printf '%s\n' "$ap_new" | grep -v "^${_gk}=")
+    # 用户自己给这个应用单独存的设置（u / ub）照旧优先——但 ub 里和内置推荐一模一样的值不算用户改的：“应用优化”页保存时会把
+    # 内置推荐的值一起抄进用户那一行（KPW6 诊断 2026-12-10：只改了后台和对比度，微信读书的 KFB_FLASH=10 跟着存成了“用户的”，
+    # 全局设成每 100 页全刷也没用，看书时还是每 10 页闪一次黑），这些键照内置推荐处理，全局设过就听全局的。
+    ap_src=$(appprof_src "$ap_pkg")
+    if [ -n "$ap_new" ] && { [ "$ap_src" = b ] || [ "$ap_src" = ub ]; }; then
+        ap_bspec=; [ "$ap_src" = ub ] && ap_bspec=$(appprof_builtin_spec "$ap_pkg")
+        for _gk in KFB_FLASH KFB_SMOOTH KFB_CONTRAST KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_HOLD KFB_REAGL_MIN KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN; do
+            grep -q "^${_gk}=" "$SYS/settings.conf" 2>/dev/null || continue
+            if [ "$ap_src" = ub ]; then
+                _ap_uv=$(printf '%s\n' "$ap_new" | sed -n "s/^${_gk}=//p" | tail -n 1)
+                _ap_bv=$(appprof_lines "$ap_bspec" | sed -n "s/^${_gk}=//p" | tail -n 1)
+                [ -n "$_ap_uv" ] && [ "$_ap_uv" = "$_ap_bv" ] || continue
             fi
+            ap_new=$(printf '%s\n' "$ap_new" | grep -v "^${_gk}=")
         done
     fi
     ap_old=$(cat $SYS/settings.app 2>/dev/null)

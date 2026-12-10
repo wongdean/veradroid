@@ -16,7 +16,7 @@ jankrec_loop() {
     mkdir -p $JR
     n=0
     while :; do
-        if [ -e $W/frozen ] || [ -e $X/ctl/sleep ]; then sleep 5; continue; fi
+        if [ -e $W/frozen ] || [ -e $W/saver_frozen ] || [ -e $W/idlefz ] || [ -e $X/ctl/sleep ]; then sleep 30; continue; fi
         # one awk for the whole line (each fork costs ~10 ms of CPU here)
         cf=; [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ] && cf=/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq
         awk 'FILENAME == "/proc/uptime" { printf "%s ", $1 }
@@ -48,7 +48,7 @@ jankrec_dump() {
     [ -d $JR ] || { t "jankdump: recorder is off (JANKREC=1 to turn it on)"; return 0; }
     d=$SYS/jank; mkdir -p $d
     f=$d/jank-$(date +%Y%m%d-%H%M%S).txt
-    now=$(cut -d' ' -f1 /proc/uptime)
+    read -r now _ < /proc/uptime 2>/dev/null || now=0
     old=$(ls -t $JR/ps.? 2>/dev/null | tail -1)
     {
         echo "# jankdump up=$now fg=$(cat $X/fg 2>/dev/null) settings: $(grep -E '^KFB_(SMOOTH|MODE|SETTLE|PACE|HZ|REAGL_MIN)=' $SYS/settings.conf 2>/dev/null | tr '\n' ' ')"

@@ -51,7 +51,7 @@ run_watch() { # which sleep.sh
     . "$1"
     # the sourced file redefines sleep_apply: put the fake back
     sleep_apply() { echo "$(now) $1" >> "$T/applied"; echo "$1" > "$W/sleep.cur"; case "$1" in saver) : > "$W/saver_frozen" ;; active) rm -f "$W/saver_frozen" ;; esac; }
-    ( sleep_watch ) </dev/null >/dev/null 2>&1 &
+    ( SLEEP_POLL_FAST_N=${2:-15}; SLEEP_POLL_BACKOFF=0; SLEEP_POLL_SAVER_S=30; sleep_watch ) </dev/null >/dev/null 2>&1 &
     echo $! > "$W/sleep.pid"; cp "$W/sleep.pid" "$T/watch.pid"
 }
 applied_at() { awk -v w="$1" '$2 == w { print $1; exit }' "$T/applied"; }
@@ -82,6 +82,13 @@ for S in host/legacy/boot/lib/sleep.sh host/k49/boot/lib/sleep.sh host/pw6/boot/
         d=$(perl -e "printf '%.1f', $(applied_at active) - $t0")
         perl -e "exit($d <= 14 ? 0 : 1)" || bad "$S: wake after a hung lipc-get-prop handled after ${d}s (want <= 14)"
     else bad "$S: wake after a hung lipc-get-prop never handled (sleep_watch blocked in lipc-get-prop)"; fi
+    stop_watch
+
+    # A definitive wake event must interrupt a 30s polling interval even while the state RPC still says saver.
+    run_watch "$S" 0
+    wait_applied saver 8 || bad "$S: saver not applied before event test"
+    echo outOfScreenSaver > "$T/events"
+    wait_applied active 4 || bad "$S: wake event did not interrupt the 30s polling interval"
     stop_watch
 
     # ---- 2b. normal readyToSuspend must NOT auto-wake ----

@@ -164,7 +164,8 @@ status_write() {
                 echo "haslightauto=1"; echo "lightauto=$fla"
             else
                 echo "haslightauto=0"
-                [ -z "$als" ] && [ -n "${W:-}" ] && [ -d "$W" ] && : > "$W/status.noals" 2>/dev/null || true
+                # 只在 powerd 答了 flAuto 和 alsLux 时记“没有传感器”：开机时 powerd 忙 / lipc 超时不能把自动亮度开关整个会话藏掉
+                [ -z "$als" ] && [ -n "$fla" ] && [ -n "$ls_l" ] && [ -n "${W:-}" ] && [ -d "$W" ] && : > "$W/status.noals" 2>/dev/null || true
             fi
         fi
         # 蓝牙翻页器桥（bt.sh）：bt=1 桥在跑，btdev=当前接管的设备

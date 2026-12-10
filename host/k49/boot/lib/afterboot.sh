@@ -212,11 +212,20 @@ klib_rw() {
     if [ "$(cat $W/mode 2>/dev/null)" = chroot ]; then
         if [ $kr_src = fsp ]; then mount --bind /mnt/us/documents $R$KLIB 2>>$LOG; else mount --bind /mnt/base-us/documents $R$KLIB 2>>$LOG; fi
     elif [ -n "$pref" ]; then
-        if [ $kr_src = fsp ] && $pref /system/bin/sh -c "export PATH=/system/bin; grep -q ' $KLIB_FSP ' /proc/mounts"; then $pref /system/bin/mount -o bind $KLIB_FSP $KLIB 2>>$LOG
-        else kr_src=raw; $pref /system/bin/mount -o bind $KLIB_MP $KLIB 2>>$LOG; fi
+        # rbind：连 klib_protect 在可写层下面做的只读子挂载（Downloads / dictionaries）一起叠上去；toybox 不认 rbind 时退回 bind
+        if [ $kr_src = fsp ] && $pref /system/bin/sh -c "export PATH=/system/bin; grep -q ' $KLIB_FSP ' /proc/mounts"; then kr_from=$KLIB_FSP; else kr_src=raw; kr_from=$KLIB_MP; fi
+        $pref /system/bin/mount -o rbind $kr_from $KLIB 2>>$LOG || $pref /system/bin/mount -o bind $kr_from $KLIB 2>>$LOG
+        # toybox 的 rbind 实际只做了普通 bind：klib_protect 做的只读子挂载再逐个 bind 到可写层上
+        for kr_d in Downloads dictionaries; do
+            $pref /system/bin/sh -c "export PATH=/system/bin; grep -q ' $kr_from/$kr_d [^ ]* ro[, ]' /proc/mounts && ! grep -q ' $KLIB/$kr_d ' /proc/mounts" \
+                && $pref /system/bin/mount -o bind $kr_from/$kr_d $KLIB/$kr_d 2>>$LOG
+        done
     fi
     t "klib: writable layer from the $( [ $kr_src = fsp ] && echo 'decrypting /mnt/us view (encrypted user store)' || echo 'user store directly')"
-    if grep " $kr_m " $kr_t 2>/dev/null | tail -1 | grep -q ' rw[,]'; then t "klib: Kindle library writable"; return 0; fi
+    if grep " $kr_m " $kr_t 2>/dev/null | tail -1 | grep -q ' rw[,]'; then
+        kr_ro=$(awk -v m="$kr_m/" 'index($2, m) == 1 && $4 ~ /^ro/ { sub(".*/", "", $2); printf " %s", $2 }' $kr_t 2>/dev/null)
+        t "klib: Kindle library writable${kr_ro:+ (read-only in Android:$kr_ro)}"; return 0
+    fi
     t "!!! klib: Kindle library is still read-only in Android"; return 1
 }
 # 开机完成后的数据自检（2026-11-13 事故后加）：
@@ -674,9 +683,12 @@ weread_xlog_tmpfs() {
 }
 
 ota_temp_cleanup() {
+    # 以前存的诊断里有删不掉的子目录（见 watchdog.sh diag_save，反馈 #154）：开机后放开一次
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data/media/0/Diagnostics" ] && chmod -R a+rwX "$SYS/data/media/0/Diagnostics" 2>/dev/null
     [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
-        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
-        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+        # 只删 30 分钟以前的：Android 起来以后跑，正在装的应用不能删
+        find "$SYS/data/app" -maxdepth 1 -name "vmdl*.tmp" -mmin +30 -exec rm -rf {} \; 2>/dev/null || true
+        find "$SYS/data/local/tmp" -maxdepth 1 \( -name "*.apk" -o -name "*.tar.gz" \) -mmin +30 -exec rm -f {} \; 2>/dev/null || true
     }
     [ -n "${VD:-}" ] && {
         rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true

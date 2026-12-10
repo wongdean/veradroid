@@ -228,7 +228,8 @@ sleep_apply_body() {
         if [ "${sv:-0}" != 1 ] && [ "$(cat $W/sleep.cur 2>/dev/null)" = saver ] && [ "$(sleep_state)" != active ]; then
             screensaver_show; sv=1
         fi
-        ( sync ) </dev/null >/dev/null 2>&1 3>&- &
+        # android_freeze 已启动后台 sync；容器留在运行时仍在这里落盘。
+        if [ ! -f "$W/saver_frozen" ]; then ( sync ) </dev/null >/dev/null 2>&1 3>&- & fi
         date +%s > $W/saver.t0      # 墙上时间（深度休眠 /proc/uptime 停走；saver_exit_check 做范围保护防无 RTC/NTP 跳变误杀）
         if [ -f $W/saver_frozen ]; then t "screensaver on, android frozen"; sleep_plog "saver on (frozen)"; else t "screensaver on, android left running"; sleep_plog "saver on (running)"; fi ;;
     active)
@@ -362,7 +363,7 @@ sleep_cpu_tick() {
     fi
 }
 sleep_poll_saver() {
-    sp_i=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_fast=0
+    sp_i=0; sp_elapsed=0; sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; sp_fast=0
     sp_to_t=; sp_to_u=; sp_to_c=
     while kill -0 "$me" 2>/dev/null && [ -f $W/sleep.pid ]; do
         sp_c=; read -r sp_c < $W/sleep.cur 2>/dev/null
@@ -370,12 +371,48 @@ sleep_poll_saver() {
         if [ "$sp_fast" = 1 ]; then
             sp_fast=0
             usleep 300000 2>/dev/null || sleep 1
-        elif [ $sp_i -lt ${SLEEP_POLL_FAST_N:-20} ]; then
-            sleep 1; sp_i=$((sp_i + 1))
-        elif [ $sp_i -lt ${SLEEP_POLL_MED_N:-60} ]; then
-            sleep ${SLEEP_POLL_SAVER_S:-2}; sp_i=$((sp_i + 1))
         else
-            sleep ${SLEEP_POLL_SLOW_S:-2}
+            if [ $sp_i -lt ${SLEEP_POLL_FAST_N:-15} ]; then
+                sp_step=1; sp_i=$((sp_i + 1))
+            elif [ "${SLEEP_POLL_BACKOFF:-1}" = 0 ]; then
+                sp_step=${SLEEP_POLL_SAVER_S:-5}
+            elif [ -n "${SLEEP_POLL_MED_N:-}" ] && [ $sp_i -lt "$SLEEP_POLL_MED_N" ]; then
+                sp_step=${SLEEP_POLL_SAVER_S:-3}; sp_i=$((sp_i + 1))
+            elif [ -n "${SLEEP_POLL_SLOW_S:-}" ]; then
+                sp_step=$SLEEP_POLL_SLOW_S
+            elif [ $sp_elapsed -lt 60 ]; then
+                sp_step=3
+            elif [ $sp_elapsed -lt 300 ]; then
+                sp_step=10
+            else
+                sp_step=${SLEEP_POLL_MAX_S:-30}
+            fi
+            if [ "${1:-}" = events ]; then
+                ( sleep "$sp_step"; echo __POLL__ >&3 ) &
+                sp_timer=$!
+                sp_ev=; read -r sp_ev _ <&3
+                if [ "$sp_ev" != __POLL__ ]; then
+                    for sp_child in $(pgrep -P "$sp_timer" 2>/dev/null); do kill "$sp_child" 2>/dev/null; done
+                    kill "$sp_timer" 2>/dev/null
+                fi
+                wait "$sp_timer" 2>/dev/null
+                case "$sp_ev" in
+                    __POLL__) ;;
+                    outOfScreenSaver|exitingScreenSaver)
+                        rm -f "$W/sleep.powerd_stuck"
+                        sleep_apply active
+                        return 0 ;;
+                    wakeupFromSuspend)
+                        # 深睡唤醒不一定是亮屏。先核对状态，再订阅出屏保事件。
+                        [ "$(sleep_state)" != active ] || sleep_apply active
+                        return 0 ;;
+                    __EOF__) set -- ;;  # 订阅不可用，继续用状态查询兜底
+                    *) return 0 ;;
+                esac
+            else
+                sleep "$sp_step"
+            fi
+            sp_elapsed=$((sp_elapsed + sp_step))
         fi
         [ -f $W/sleep.pid ] || return 1
         sp_raw=$(sleep_raw_state)
@@ -449,16 +486,21 @@ sleep_watch() {
     if [ "${SLEEP_POLL:-0}" != 1 ] && command -v lipc-wait-event >/dev/null 2>&1 && { rm -f $sw_fifo; mkfifo $sw_fifo 2>/dev/null; }; then
         while kill -0 "$me" 2>/dev/null; do
             sw_cur=; read -r sw_cur < $W/sleep.cur 2>/dev/null
-            if [ "$sw_cur" = saver ] || [ -f $W/saver_frozen ]; then
-                sleep_poll_saver || break
-                continue
-            fi
-            sw_to=${SLEEP_RESUB:-180}
+            sw_to=${SLEEP_RESUB:-300}
             rm -f $sw_fifo; mkfifo $sw_fifo 2>/dev/null || break
             exec 3<>$sw_fifo
             sw_now; sw_t0=$sw_n
             ( lipc-wait-event com.lab126.powerd goingToScreenSaver,outOfScreenSaver,wakeupFromSuspend,exitingScreenSaver </dev/null >&3 2>/dev/null; echo __EOF__ >&3 ) </dev/null >/dev/null 2>&1 &
             sw_lw=$!
+            if [ "$sw_cur" = saver ] || [ -f "$W/saver_frozen" ]; then
+                sleep_poll_saver events; sw_poll_rc=$?
+                for _sw_c in $(pgrep -P "$sw_lw" 2>/dev/null); do kill -9 "$_sw_c" 2>/dev/null; done
+                kill -9 "$sw_lw" 2>/dev/null
+                wait "$sw_lw" 2>/dev/null
+                exec 3>&-
+                [ "$sw_poll_rc" = 0 ] || break
+                continue
+            fi
             ( sleep $sw_to; echo __TICK__ >&3 ) </dev/null >/dev/null 2>&1 &
             sw_kp=$!
             sw_got_ev=0; sw_eof=0; sw_wake=0

@@ -34,8 +34,9 @@ for h in pw6 k49; do
     for k in $APPK; do
         [ "$(grep -c "KFB_IMG $APPK KFB_SCROLLWFM KFB_ANIM_MODE" $S)" -ge 3 ] || fail "$S: $k missing from a key list"
     done
-    for c in SCROLLDELAY SCROLLSTYLE GCN MONO MAXDEFER FLIPINPUT; do
-        grep -q "epd_send $c " $S || fail "$S: epd_send_smooth does not send $c"
+    batch=$(sh -c '. "$1"; epd_send_batch() { [ "$#" = 1 ] && printf "%s\n" "$1"; }; epd_send_smooth' sh "$S") || fail "$S: epd_send_smooth batch failed"
+    for c in SCROLLDELAY SCROLLSTYLE GCN MONO MAXDEFER FLIPINPUT SCROLLWFM TURNHOLD; do
+        printf '%s\n' "$batch" | grep -q "^$c " || fail "$S: epd_send_smooth does not send $c"
     done
     grep -q 'echo "BOOST_MS=' $S && grep -q 'echo "SCROLL_PX=' $S || fail "$S: gestures_write does not pass boost / scroll"
     grep -q -- '--scroll-delay ${KFB_SCROLLDELAY:-500}' host/$h/boot/lib/container.sh || fail "$h container.sh: no --scroll-delay"
@@ -45,7 +46,6 @@ for h in pw6 k49; do
     # follow-finger: early release, A2 scroll waveform, real-time priorities
     for k in PASS_PX KFB_SCROLLWFM EPD_RT INPUT_RT; do grep -q "^    $k=" $S || fail "$S: no default for $k"; done
     grep -q 'echo "PASS_PX=' $S || fail "$S: gestures_write does not pass PASS_PX"
-    grep -q 'epd_send SCROLLWFM ' $S || fail "$S: epd_send_smooth does not send SCROLLWFM"
     grep -q -- '--rt ${EPD_RT:-0}' host/$h/boot/lib/container.sh || fail "$h container.sh: no --rt for the bridge"
     grep -q -- '--rt ${INPUT_RT:-0}' host/$h/boot/lib/input.sh || fail "$h input.sh: no --rt for the touch front end"
     grep -q '/dev/shm/vd-tracefs' host/$h/boot/lib/container.sh || fail "$h container.sh: no tracefs debug switch"
@@ -54,7 +54,6 @@ done
 grep -q 'strncmp(line, "TURNHOLD"' $E && grep -q '^ \*     TURNHOLD' $E || fail "epd.c: no TURNHOLD"
 for h in pw6 k49; do
     grep -q '^    KFB_TURNHOLD=0 ' host/$h/boot/lib/settings.sh || fail "$h settings.sh: no default for KFB_TURNHOLD"
-    grep -q 'epd_send TURNHOLD ' host/$h/boot/lib/settings.sh || fail "$h settings.sh: epd_send_smooth does not send TURNHOLD"
     grep -q 'FLIPINPUT|TURNHOLD|' host/$h/boot/lib/cmd.sh || fail "$h cmd.sh: appdisp regex has no TURNHOLD"
 done
 grep -q 'echo "TURNHOLD ${KFB_TURNHOLD:-0}"' host/pw6/boot/lib/appprof.sh || fail "appprof_send does not send TURNHOLD"

@@ -350,6 +350,7 @@ wifi_connect() {
     fi
     orig=$(wifi_current)
     if [ "$(wifi_state)" != 1 ]; then
+        rm -f "$W/wifi.idleoff" "$W/wifi.idle"
         wifi_set 1
         i=0; while [ $i -lt 15 ] && [ "$(lipc-get-prop com.lab126.wifid enable 2>/dev/null)" != 1 ]; do sleep 1; i=$((i + 1)); done
         [ "$(wifi_state)" = 1 ] || { t "wificonnect: wifi did not come on"; wifi_result ok=0 "error=wifioff" "essid=$hex"; return 1; }
@@ -794,8 +795,8 @@ cmd_listen() {
         optimize) ( opt_run ) 3>&- & ;;   # 面板的“优化机器状态”（opt_run）
         poke|dl.active) touch $W/dl.active 2>/dev/null; vd_timeout 5 lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
         wifi)    case "$a" in
-                     0) touch "$W/wifi.useroff" 2>/dev/null; rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 0; status_write ;;
-                     1) rm -f $W/wifi.useroff $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 1; status_write ;;
+                     0) touch "$W/wifi.useroff" 2>/dev/null; rm -f $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 0; type net_offline_sync >/dev/null 2>&1 && net_offline_sync none; status_write ;;
+                     1) rm -f $W/wifi.useroff $W/wifi.idleoff $W/wifi.saveroff $W/wifi.idle $W/wifi.nonet $W/wifi.nonet.chk; wifi_set 1; status_write; type net_heal_kick >/dev/null 2>&1 && net_heal_kick resume 3>&- ;;
                  esac ;;   # 只开关 Wi-Fi，不动飞行模式和蓝牙（common.sh wifi_set）
         wifilist)    ( wifi_list ) 3>&- & ;;
         wificonnect) ( wifi_connect "$a" ) 3>&- & ;;   # 参数在 wifi_connect 里校验（十六进制、没有控制字符）；新网络的密码另走管理请求 wifipsk

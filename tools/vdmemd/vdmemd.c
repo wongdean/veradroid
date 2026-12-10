@@ -33,6 +33,10 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <poll.h>
+#include <sys/inotify.h>
+#endif
 
 #define MAX_PROCS           256
 #define MAX_EXCLUDES        64
@@ -166,11 +170,22 @@ static const char *g_touch_ts_path = "/dev/shm/veradroid/kfb/touch_ts";
 static const char *g_compact_path = "/proc/sys/vm/compact_memory";
 static int g_compact_disabled = 0;
 static int g_last_tick_frozen = 0;
-static int g_last_tick_avail_mb = 9999;
-static int64_t g_last_tick_touch_ms = 0;
-static uint64_t g_last_tick_pgmaj_delta = 0;
-static int g_last_tick_pending_bg = 0;
-static int64_t g_start_ms = 0;
+/* Battery (#134 / PR #72): adaptive tick & /proc scan backoff + Linux inotify sleep.
+   Main loop only (unit tests call vdmemd_tick directly with g_adaptive = 0). */
+#define ACTIVE_WINDOW_MS     10000
+#define DEEP_IDLE_WINDOW_MS  30000
+#define IDLE_TICK_MS         1000
+#define DEEP_IDLE_TICK_MS    2500
+#define IDLE_SCAN_MS         2500
+#define FROZEN_TICK_MS       5000
+static int g_adaptive = 0;
+static int g_adaptive_cli = -1;
+static int64_t g_last_scan_ms = 0;
+static int64_t g_last_pgmaj_ms = 0;
+static int g_last_tick_active = 1;
+static int g_last_tick_deep_idle = 0;
+static int g_last_avail_mb = -1;
+static char g_last_scan_fg[MAX_PKG_LEN];
 static const volatile uint64_t *g_touch_ts_map = NULL;
 static int64_t g_touch_ts_retry_ms = -10000;
 static int64_t g_last_parasite_kill_ms = 0;
@@ -610,10 +625,9 @@ static void read_fg_pkg(char *out, size_t cap)
     }
 }
 
-static int android_is_frozen(void)
+static int has_freeze_marker(void)
 {
     char path[320];
-    char buf[64];
     snprintf(path, sizeof(path), "%s/frozen", g_work_dir);
     if (access(path, F_OK) == 0)
         return 1;
@@ -623,6 +637,14 @@ static int android_is_frozen(void)
     snprintf(path, sizeof(path), "%s/idlefz", g_work_dir);
     if (access(path, F_OK) == 0)
         return 1;
+    return 0;
+}
+
+static int android_is_frozen(void)
+{
+    if (has_freeze_marker()) return 1;
+    char path[320];
+    char buf[64];
     snprintf(path, sizeof(path), "%s/freezer/vd/freezer.state", g_work_dir);
     if (read_trim_line(path, buf, sizeof(buf)) == 0 && strcmp(buf, "FROZEN") == 0)
         return 1;
@@ -1000,6 +1022,7 @@ static void usage(const char *prog)
            "  -g, --grace <sec>       Background freeze grace seconds (default: 10)\n"
            "  -f, --freeze <0|1>      Enable background SIGSTOP freeze (default: 1)\n"
            "      --parasite <0|1>    Enable parasite subprocess hunter (default: 1)\n"
+           "      --adaptive <0|1>    Enable adaptive tick backoff & inotify sleep (default: 1)\n"
            "      --touch-ts <path>   Shared touch timestamp file (default: /dev/shm/veradroid/kfb/touch_ts)\n"
            "  -m, --emer-mb <mb>      Emergency MemAvailable MB (default: auto 40/64)\n"
            "  -p, --pgmaj-burst <n>   pgmajfault delta trigger (default: 32)\n"
@@ -1016,36 +1039,50 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
     (void)gen;
     if (android_is_frozen()) {
         g_last_tick_frozen = 1;
-        g_last_tick_pending_bg = 0;
         return;
     }
     g_last_tick_frozen = 0;
 
     int cur_total_mb = total_mb, cur_avail_mb = 9999;
     (void)read_meminfo(&cur_total_mb, &cur_avail_mb);
-    g_last_tick_avail_mb = cur_avail_mb;
 
     uint64_t cur_pgmaj = *prev_pgmaj;
     uint64_t pgmaj_delta = 0;
     if (read_pgmajfault(&cur_pgmaj) == 0) {
         if (*have_pgmaj && cur_pgmaj >= *prev_pgmaj)
             pgmaj_delta = cur_pgmaj - *prev_pgmaj;
+        /* adaptive ticks: the burst threshold is per g_interval_ms, scale a longer gap down to it */
+        if (g_adaptive && g_last_pgmaj_ms > 0 && now - g_last_pgmaj_ms > g_interval_ms && g_interval_ms > 0)
+            pgmaj_delta = pgmaj_delta * (uint64_t)g_interval_ms / (uint64_t)(now - g_last_pgmaj_ms);
+        g_last_pgmaj_ms = now;
         *prev_pgmaj = cur_pgmaj;
         *have_pgmaj = 1;
     }
-    g_last_tick_pgmaj_delta = pgmaj_delta;
 
     int64_t touch_ts = read_touch_ts_ms(now);
-    g_last_tick_touch_ms = touch_ts;
-    int in_touch_sprint = (touch_ts > 0 && now >= touch_ts && (now - touch_ts) < TOUCH_SPRINT_MS);
-    int pending_bg = 0;
+    int64_t touch_age = (touch_ts > 0 && now >= touch_ts) ? (now - touch_ts) : -1;
+    int in_touch_sprint = (touch_age >= 0 && touch_age < TOUCH_SPRINT_MS);
+    g_last_tick_active = (touch_age >= 0 && touch_age < ACTIVE_WINDOW_MS) || (cur_avail_mb < g_emer_mb + 16);
+    int avail_delta = (g_last_avail_mb >= 0) ? abs(cur_avail_mb - g_last_avail_mb) : 0;
+    g_last_avail_mb = cur_avail_mb;
+    g_last_tick_deep_idle = (!g_last_tick_active &&
+                             (touch_age < 0 || touch_age >= DEEP_IDLE_WINDOW_MS) &&
+                             cur_avail_mb >= g_emer_mb + 32 && avail_delta < 8);
 
     char fg_pkg[MAX_PKG_LEN];
     fg_pkg[0] = '\0';
     int fg_is_third_party = 0;
     read_fg_pkg(fg_pkg, sizeof(fg_pkg));
 
-    if (in_touch_sprint) {
+    /* #134: idle (no touch for ACTIVE_WINDOW_MS): no full /proc walk unless something changed or IDLE_SCAN_MS passed */
+    int skip_scan = 0;
+    if (g_adaptive && !in_touch_sprint && !g_last_tick_active && g_last_scan_ms > 0 &&
+        now - g_last_scan_ms < IDLE_SCAN_MS && strcmp(fg_pkg, g_last_scan_fg) == 0 && cur_avail_mb >= g_emer_mb)
+        skip_scan = 1;
+
+    if (skip_scan) {
+        /* nothing: the tracked list from the last scan stays; the thrashing guard below still runs */
+    } else if (in_touch_sprint) {
         /* Even during touch sprint, immediately thaw/restore any tracked process matching fg_pkg
          * so rapid taps switching to a previously SIGSTOP'd app cannot leave it stuck in T state. */
         if (fg_pkg[0]) {
@@ -1065,6 +1102,8 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
             }
         }
     } else {
+        g_last_scan_ms = now;
+        snprintf(g_last_scan_fg, sizeof(g_last_scan_fg), "%s", fg_pkg);
         refresh_container_id();
         (void)warm_core_libs_once(cur_total_mb);
 
@@ -1138,8 +1177,6 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                         e->kill_sent = 1;
                         g_last_parasite_kill_ms = now;
                         parasite_note_kill(cmdline);
-                    } else if (!e->kill_sent) {
-                        pending_bg = 1;
                     }
                     continue;
                 }
@@ -1194,15 +1231,12 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
                                     fprintf(stderr, "vdmemd: freeze bg pid=%d pkg=%s adj=%d\n", (int)pid, pkg, adj);
                             }
                         }
-                        if (!e->frozen)
-                            pending_bg = 1;
                     }
                 }
             }
             closedir(pd);
         }
         prune_dead_procs(gen);
-        g_last_tick_pending_bg = pending_bg;
 
         /* B. 256MB (MemTotal < 400MB) single-task exclusive escort:
          * when foreground is a 3rd-party reading app, SIGKILL other cached (adj >= 900) 3rd-party bg apps. */
@@ -1301,6 +1335,51 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
 }
 
 #ifndef VDMEMD_TEST
+#ifdef __linux__
+/* Ignore unrelated tmpfs activity without restarting the scan deadline. */
+static int wait_for_change(int fd, int work_wd, int ctl_wd, int timeout_ms)
+{
+    sigset_t blocked, original;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGTERM);
+    sigaddset(&blocked, SIGINT);
+    sigprocmask(SIG_BLOCK, &blocked, &original);
+    int64_t until = mono_ms() + timeout_ms;
+    int result = 0;
+    while (!g_stop) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int64_t left = until - mono_ms();
+        if (timeout_ms >= 0 && left <= 0) break;
+        struct timespec delay = { left / 1000, (long)(left % 1000) * 1000000L };
+        int ready = ppoll(&pfd, 1, timeout_ms < 0 ? NULL : &delay, &original);
+        if (ready < 0 && errno == EINTR) break;
+        if (ready < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) { result = -1; break; }
+        if (ready == 0) break;
+        union { struct inotify_event align; char data[1024]; } events;
+        ssize_t n = read(fd, events.data, sizeof(events.data));
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n <= 0) { result = -1; break; }
+        int changed = 0;
+        for (size_t off = 0; off < (size_t)n;) {
+            const struct inotify_event *ev = (const struct inotify_event *)(events.data + off);
+            off += sizeof(*ev) + ev->len;
+            if (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) {
+                result = -1;
+                break;
+            }
+            if ((ev->mask & IN_Q_OVERFLOW) || (ev->len &&
+                ((ev->wd == work_wd && (!strcmp(ev->name, "frozen") || !strcmp(ev->name, "saver_frozen") ||
+                                        !strcmp(ev->name, "idlefz"))) ||
+                 (timeout_ms >= 0 && ev->wd == ctl_wd && (!strcmp(ev->name, "fg") || !strcmp(ev->name, "lasttouch"))))))
+                changed = 1;
+        }
+        if (changed || result < 0) break;
+    }
+    sigprocmask(SIG_SETMASK, &original, NULL);
+    return result;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const char *env_w = getenv("W");
@@ -1342,6 +1421,8 @@ int main(int argc, char **argv)
             g_freeze_enabled = atoi(argv[++i]) ? 1 : 0;
         } else if (strcmp(argv[i], "--parasite") == 0 && i + 1 < argc) {
             g_parasite_enabled = atoi(argv[++i]) ? 1 : 0;
+        } else if (strcmp(argv[i], "--adaptive") == 0 && i + 1 < argc) {
+            g_adaptive_cli = atoi(argv[++i]) ? 1 : 0;
         } else if (strcmp(argv[i], "--touch-ts") == 0 && i + 1 < argc) {
             g_touch_ts_path = argv[++i];
         } else if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--emer-mb") == 0) && i + 1 < argc) {
@@ -1377,16 +1458,49 @@ int main(int argc, char **argv)
         g_emer_mb = 40;
     }
 
+    if (g_adaptive_cli >= 0) {
+        g_adaptive = g_adaptive_cli;
+    } else {
+        const char *env_ad = getenv("VDMEMD_ADAPTIVE");
+        g_adaptive = (env_ad == NULL || strcmp(env_ad, "0") != 0);
+    }
+    int inotify_fd = -1;
+#ifdef __linux__
+    int work_wd = -1, ctl_wd = -1;
+    if (g_adaptive) {
+        inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (inotify_fd < 0 && errno == ENOSYS) {
+            inotify_fd = inotify_init();
+            if (inotify_fd >= 0 && (fcntl(inotify_fd, F_SETFL, O_NONBLOCK) < 0 ||
+                                   fcntl(inotify_fd, F_SETFD, FD_CLOEXEC) < 0)) {
+                close(inotify_fd);
+                inotify_fd = -1;
+            }
+        }
+        if (inotify_fd >= 0) {
+            work_wd = inotify_add_watch(inotify_fd, g_work_dir,
+                                        IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM |
+                                        IN_DELETE_SELF | IN_MOVE_SELF);
+            if (work_wd < 0) {
+                close(inotify_fd);
+                inotify_fd = -1;
+            } else if (g_ctl_dir[0]) {
+                ctl_wd = inotify_add_watch(inotify_fd, g_ctl_dir,
+                                           IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB);
+            }
+        }
+    }
+#endif
     uint64_t prev_pgmaj = 0;
     int have_pgmaj = (read_pgmajfault(&prev_pgmaj) == 0);
+    g_last_pgmaj_ms = mono_ms();
     int64_t last_kill_ms = 0;
     uint32_t gen = 0;
-    g_start_ms = mono_ms();
 
     if (g_verbose) {
-        fprintf(stderr, "vdmemd: start work=%s ctl=%s total=%dMB emer=%dMB freeze=%d grace=%ds interval=%dms\n",
+        fprintf(stderr, "vdmemd: start work=%s ctl=%s total=%dMB emer=%dMB freeze=%d grace=%ds interval=%dms adaptive=%d inotify=%d\n",
                 g_work_dir, g_ctl_dir[0] ? g_ctl_dir : "-", total_mb, g_emer_mb,
-                g_freeze_enabled, g_grace_ms / 1000, g_interval_ms);
+                g_freeze_enabled, g_grace_ms / 1000, g_interval_ms, g_adaptive, inotify_fd >= 0 ? 1 : 0);
     }
 
     while (!g_stop) {
@@ -1398,29 +1512,30 @@ int main(int argc, char **argv)
         if (g_once || g_stop)
             break;
 
-        int sleep_ms = g_interval_ms;
-        if (g_last_tick_frozen) {
-            sleep_ms = 2000;
-        } else if (g_last_tick_avail_mb >= g_emer_mb * 2 && g_last_tick_pgmaj_delta == 0) {
-            int64_t idle_ms = (g_last_tick_touch_ms > 0 && now >= g_last_tick_touch_ms)
-                ? (now - g_last_tick_touch_ms)
-                : (now - g_start_ms);
-            if (total_mb > 640) {
-                if (!g_last_tick_pending_bg && idle_ms >= 15000 && sleep_ms < 4000)
-                    sleep_ms = 4000;
-                else if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 2000)
-                    sleep_ms = 2000;
-                else if (idle_ms >= 3000 && sleep_ms < 1000)
-                    sleep_ms = 1000;
-            } else if (!g_last_tick_pending_bg && idle_ms >= 8000 && sleep_ms < 1000) {
-                sleep_ms = 1000;
-            }
+        int sleep_ms = g_last_tick_frozen ? FROZEN_TICK_MS : g_interval_ms;
+        if (g_adaptive && !g_last_tick_frozen) {
+            if (g_last_tick_deep_idle && sleep_ms < DEEP_IDLE_TICK_MS)
+                sleep_ms = DEEP_IDLE_TICK_MS;
+            else if (!g_last_tick_active && sleep_ms < IDLE_TICK_MS)
+                sleep_ms = IDLE_TICK_MS;
         }
+#ifdef __linux__
+        if (inotify_fd >= 0) {
+            /* A bare freezer.state transition may not generate an inotify event in g_work_dir. */
+            int timeout_ms = g_last_tick_frozen && has_freeze_marker() ? -1 : sleep_ms;
+            if (wait_for_change(inotify_fd, work_wd, ctl_wd, timeout_ms) == 0) continue;
+            close(inotify_fd);
+            inotify_fd = -1;
+        }
+#endif
         struct timespec req;
         req.tv_sec = sleep_ms / 1000;
         req.tv_nsec = (long)(sleep_ms % 1000) * 1000000L;
         (void)nanosleep(&req, NULL);
     }
+
+    if (inotify_fd >= 0)
+        close(inotify_fd);
 
     thaw_all_frozen();
     touch_ts_unmap();

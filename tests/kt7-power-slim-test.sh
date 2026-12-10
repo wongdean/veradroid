@@ -384,7 +384,7 @@ grep -q 'H > 1800 && EDGE > 0 && EDGE < 160' input/vinput.c || fail "vinput.c mi
 grep -q 'sensor_sync();' input/vinput.c || fail "vinput.c lost KT7 sensor_sync gating"
 for h in pw6 k49 legacy; do
     grep -q 'KFB_REAGL_MIN' "host/$h/boot/lib/appprof.sh" || fail "$h appprof.sh missing 2.0.23 8-key protection"
-    grep -q 'home' "host/$h/boot/lib/settings.sh" && grep -q 'epd_send ANIM 0' "host/$h/boot/lib/settings.sh" || fail "$h settings.sh missing home ANIM 0"
+    grep -q 'home' "host/$h/boot/lib/settings.sh" && grep -q 'ANIM 0' "host/$h/boot/lib/settings.sh" || fail "$h settings.sh missing home ANIM 0"
     grep -q 'eth0|wlan0|mlan0' "host/$h/boot/lib/settings.sh" || fail "$h settings.sh missing mlan0 DNS case"
 done
 
@@ -422,7 +422,7 @@ for h in pw6 k49 legacy; do
     grep -q 'cpu_gov_run_apply' "$b/lib/memory.sh" && grep -q 'cpu_gov_run_restore' "$b/lib/memory.sh" || fail "$h memory.sh missing cpu_gov_run hooks"
     grep -q 'cpu_gov_run_restore' "$b/stop.sh" && grep -q 'cpuctl_cleanup' "$b/stop.sh" || fail "$h stop.sh missing --stale cpu/cpuctl cleanup"
     grep -q 'bg_cpu_tick' "$b/lib/watchdog.sh" && grep -q 'wd_sleep_for' "$b/lib/watchdog.sh" || fail "$h watchdog.sh missing wd_sleep_for/bg_cpu_tick"
-    grep -q 'SLEEP_RESUB:-180' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_FAST_N:-20' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_SLOW_S:-2' "$b/lib/sleep.sh" && grep -q 'sp_fast=1' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tiered poll backoff or fast wake re-poll"
+    grep -q 'SLEEP_RESUB:-300' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_FAST_N:-15' "$b/lib/sleep.sh" && grep -q 'SLEEP_POLL_MAX_S:-30' "$b/lib/sleep.sh" && grep -q 'sp_fast=1' "$b/lib/sleep.sh" || fail "$h sleep.sh missing tiered poll backoff or fast wake re-poll"
 done
 
 # 4a. BG_RESTRICT with real outer `sh -c "export ...; $*"` wrapper + stateful mock `cmd` binary
@@ -577,6 +577,7 @@ echo "$out_cp" | grep -q '^CLEAN=0 RMTASKS=701,$' || fail "mem_keep_off did not 
 WD=$T/wd; mkdir -p "$WD/w" "$WD/x/ctl" "$WD/x/home"
 : > "$WD/w/booted"
 out_wd=$(W="$WD/w" X="$WD/x" sh -c '
+    alive() { return 0; }
     . host/pw6/boot/lib/watchdog.sh
     echo "NO_TOUCH=$(wd_sleep_for)"
     touch "$X/lasttouch"
@@ -584,6 +585,9 @@ out_wd=$(W="$WD/w" X="$WD/x" sh -c '
     stat() { case "$*" in *lasttouch*) echo 100 ;; *) echo 190 ;; esac; }
     date() { echo 200; }
     echo "CALM=$(wd_sleep_for)"
+    alive() { return 1; }
+    echo "NOCMD=$(wd_sleep_for)"
+    alive() { return 0; }
     : > "$W/fwd.id"
     echo "FWD=$(wd_sleep_for)"
     rm -f "$W/fwd.id"; : > "$W/saver_frozen"
@@ -592,6 +596,7 @@ out_wd=$(W="$WD/w" X="$WD/x" sh -c '
 echo "$out_wd" | grep -q '^NO_TOUCH=20$' || fail "wd_sleep_for missing lasttouch should stay 20: $out_wd"
 echo "$out_wd" | grep -q '^ACTIVE=20$' || fail "wd_sleep_for active touch should be 20: $out_wd"
 echo "$out_wd" | grep -q '^CALM=45$' || fail "wd_sleep_for calm idle did not back off to 45: $out_wd"
+echo "$out_wd" | grep -q '^NOCMD=20$' || fail "wd_sleep_for dead cmd.pid should stay 20: $out_wd"
 echo "$out_wd" | grep -q '^FWD=20$' || fail "wd_sleep_for fwd.id should be 20: $out_wd"
 echo "$out_wd" | grep -q '^SAVER=120$' || fail "wd_sleep_for saver_frozen should be 120: $out_wd"
 
@@ -879,9 +884,11 @@ out_sw=$(W="$SW/w" X="$SW/x" VD="$SW" SYS="$SW" SWT="$SW" PATH="$SW/bin:$PATH" F
     WIFI_SAVER_OFF=0; wifi_saver_off
     echo "OFF0=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
     WIFI_SAVER_OFF=1
-    # Guarded by SSH, adbfwd.id, adb.until, dl.active, pkg_busy, and wifi.idleoff
+    # Guarded by SSH only when WIFI_SAVER_SSH_GUARD=1 (default ignores zombie/idle SSH)
     echo "   2: 2C1FA8C0:08AE 201FA8C0:C5C1 01" >> "$SWT/tcp"
-    wifi_saver_off; echo "SSH=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    WIFI_SAVER_SSH_GUARD=1 wifi_saver_off; echo "SSH_GUARD=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    WIFI_SAVER_SSH_GUARD=0 wifi_saver_off; echo "SSH_DEF=$([ -f $W/wifi.saveroff ] && echo 1 || echo 0)"
+    rm -f "$W/wifi.saveroff"; echo 1 > "$W/wstate"; : > "$W/wset"
     grep -v "2C1FA8C0:08AE" "$SWT/tcp" > "$SWT/tcp.n" && mv -f "$SWT/tcp.n" "$SWT/tcp"
     touch "$W/adb.until"; wifi_saver_off; rm -f "$W/adb.until"
     touch "$W/pkg.busy"; wifi_saver_off; rm -f "$W/pkg.busy"
@@ -931,7 +938,8 @@ out_sw=$(W="$SW/w" X="$SW/x" VD="$SW" SYS="$SW" SWT="$SW" PATH="$SW/bin:$PATH" F
 ' 2>&1) || fail "WIFI_SAVER_OFF/KINDLE_SLIM test crashed: $out_sw"
 for pat in \
     "OFF0=0" \
-    "SSH=0" \
+    "SSH_GUARD=0" \
+    "SSH_DEF=1" \
     "GUARDS=0" \
     "MAN0=0" \
     "SAVER=0,1" \
@@ -1340,11 +1348,13 @@ for h_up in pw6 k49 legacy; do
     mkdir -p "$U/bin" "$U/w/kfb/ctl" "$U/sys/data/app/vmdl123.tmp" "$U/sys/data/local/tmp" "$U/sys/data/system" "$U/sys/data/data" "$U/sys/data/user/0" "$U/vd/state" "$U/vd/tmp/sub"
     echo kt7 > "$U/sys/model"
     : > "$U/sys/data/local/tmp/foo.apk"
+    : > "$U/sys/data/local/tmp/fresh.apk"
     : > "$U/sys/data/local/tmp/aot-bar.tar.gz"
     : > "$U/sys/data/local/tmp/keep.txt"
     : > "$U/vd/state/ota-2.0.72.tar.gz"
     : > "$U/vd/state/keep.state"
     : > "$U/vd/tmp/sub/junk"
+    touch -t 202001010000 "$U/sys/data/app/vmdl123.tmp" "$U/sys/data/local/tmp/foo.apk" "$U/sys/data/local/tmp/aot-bar.tar.gz"
 
     # A) Group 1 wiring across host scripts
     grep -q 'hostsvc_kick' "$b_up/../boot/action.sh" 2>/dev/null || grep -q 'hostsvc_kick' "$b_up/action.sh" || fail "$h_up action.sh missing hostsvc_kick"
@@ -1427,7 +1437,7 @@ EOF
         . "$U/fn-ota.sh"
         ota_temp_cleanup
     ' || fail "$h_up ota_temp_cleanup failed"
-    [ ! -e "$U/sys/data/app/vmdl123.tmp" ] && [ ! -e "$U/sys/data/local/tmp/foo.apk" ] && [ ! -e "$U/sys/data/local/tmp/aot-bar.tar.gz" ] && [ -f "$U/sys/data/local/tmp/keep.txt" ] || fail "$h_up ota_temp_cleanup wrong SYS cleanup"
+    [ ! -e "$U/sys/data/app/vmdl123.tmp" ] && [ ! -e "$U/sys/data/local/tmp/foo.apk" ] && [ -f "$U/sys/data/local/tmp/fresh.apk" ] && [ ! -e "$U/sys/data/local/tmp/aot-bar.tar.gz" ] && [ -f "$U/sys/data/local/tmp/keep.txt" ] || fail "$h_up ota_temp_cleanup wrong SYS cleanup"
     [ ! -e "$U/vd/state/ota-2.0.72.tar.gz" ] && [ -f "$U/vd/state/keep.state" ] && [ ! -e "$U/vd/tmp/sub/junk" ] || fail "$h_up ota_temp_cleanup wrong VD cleanup"
     grep -q 'ota_temp_cleanup' "$b_up/lib/afterboot.sh" || fail "$h_up afterboot.sh missing ota_temp_cleanup call"
 
@@ -1523,11 +1533,48 @@ EOF
 
     case "$h_up" in
         pw6|k49)
-            awk '/epd_send_smooth/{s=NR} /epd_send QPASS/{q=NR} END{exit !(s && q && q > s)}' "$b_up/lib/settings.sh" || fail "$h_up settings.sh: epd_send QPASS must run after epd_send_smooth"
+            : > "$U/w/kfb/ctl/settings.new"
+            batch_sa=$(W="$U/w" X="$U/w/kfb" SYS="$U/sys" VD="$U/vd" sh -c '
+                . "'"$b_up"'/lib/settings.sh"
+                t() { :; }; settings_load() { KFB_CONTRAST=1.3; KFB_DITHER=3; KFB_FLASH=0; KFB_INVERT=0; KFB_MODE=0; KFB_SETTLE=120; KFB_SMOOTH=3; KFB_QPASS=0; KFB_IMG=0; KFB_SWIPE=1; KFB_ANIM_MODE=0; KFB_ANIM_DIR=2; KFB_ANIM_STEPS=12; KFB_ANIM_MIN=60; KFB_HOLD=70; KFB_COLOR=1; KFB_PWRDOWN=; DNS_MODE=auto; }
+                epd_send_batch() { printf "%s\n" "$1"; }
+                dns_apply() { :; }; gestures_write() { :; }; wd_settings_sync() { :; }; status_write() { :; }; wifi_ps_apply() { :; }; ksm_apply() { :; }; bg_restrict_apply() { :; }; cpu_gov_run_apply() { :; }
+                settings_apply
+            ' 2>/dev/null)
+            printf '%s\n' "$batch_sa" | awk '/^IMG /{s=NR} /^QPASS /{q=NR} END{exit !(s && q && q > s)}' || fail "$h_up settings.sh: QPASS must appear after epd_smooth_lines (IMG) in settings_apply batch: $batch_sa"
             awk '/veradroid-epd run/{ if (!match($0, /--img-gray.*--qpass/)) exit 1; ok=1 } END{exit !ok}' "$b_up/lib/container.sh" || fail "$h_up container.sh: --qpass must appear after --img-gray"
             ;;
     esac
+
+    # K) Option A1 regressions: saver Wi-Fi vs zombie SSH, net_watch_tick status_write, action.sh poke fast-path
+    out_wssh=$(U="$U" sh -c '
+        W="$U/w"; X="$U/w/kfb"
+        . "'"$b_up"'/lib/memkeep.sh"
+        t() { echo "T:$*"; }
+        wifi_state() { echo 1; }
+        wifi_set() { echo "WSET:$1"; return 0; }
+        wifi_ssh_busy() { return 0; }
+        wifi_web_busy() { return 1; }
+        pkg_busy() { return 1; }
+        WIFI_SAVER_OFF=1
+        rm -f "$W/wifi.saveroff" "$W/wifi.idleoff" "$W/wifi.useroff" "$X/settings"
+        echo saver > "$W/sleep.cur"
+        WIFI_SAVER_SSH_GUARD=0; wifi_saver_off
+        echo "DEF_OFF=$([ -f "$W/wifi.saveroff" ] && echo 1 || echo 0)"
+        rm -f "$W/wifi.saveroff"
+        WIFI_SAVER_SSH_GUARD=1; wifi_saver_off
+        echo "GUARD_OFF=$([ -f "$W/wifi.saveroff" ] && echo 1 || echo 0)"
+    ' 2>&1) || fail "$h_up wifi_saver_off SSH guard test crashed: $out_wssh"
+    echo "$out_wssh" | grep -q '^DEF_OFF=1$' && echo "$out_wssh" | grep -q '^GUARD_OFF=0$' || fail "$h_up wifi_saver_off SSH guard wrong: $out_wssh"
+
+    grep -q 'status_write' "$b_up/lib/network.sh" || fail "$h_up network.sh missing status_write sync"
+    grep -q 'net_offline_sync none' "$b_up/lib/cmd.sh" && grep -q 'net_heal_kick resume' "$b_up/lib/cmd.sh" || fail "$h_up cmd.sh wifi 0/1 missing immediate net sync"
+    grep -q '\[ -n "\$fla" \] && \[ -n "\$ls_l" \]' "$b_up/lib/status.sh" || fail "$h_up status.sh status.noals missing lipc success guard"
+    grep -q 'compile.pss' "$b_up/stop.sh" || fail "$h_up stop.sh missing compile.pss restore"
+    grep -q 'if \[ "\$1" = poke \]; then' "$b_up/action.sh" || fail "$h_up action.sh missing poke fast-path"
 done
-grep -q 'NOFLIP 1500' input/vinput.c && grep -q 'sensor_sync' input/vinput.c || fail "vinput.c missing NOFLIP 1500 or sensor_sync"
+grep -q 'NOFLIP 1500' input/vinput.c && grep -q 'sensor_sync' input/vinput.c && grep -q 'epd_cmd_try' input/vinput.c || fail "vinput.c missing NOFLIP 1500, sensor_sync, or epd_cmd_try"
+grep -q 'fstatat(pd_fd' tools/vdmemd/vdmemd.c && grep -q 'inotify_add_watch' tools/vdmemd/vdmemd.c && grep -q 'has_freeze_marker' tools/vdmemd/vdmemd.c || fail "vdmemd.c missing fstatat pre-filter or inotify/has_freeze_marker"
+grep -q 'vswipe_block' display/epd.c && grep -q 'uint8_t blk\[16\]\[16\]' display/epd.c || fail "epd.c missing #141 vswipe_block or 16x16 tiled rotate"
 
 echo "PASS kt7-power-slim"

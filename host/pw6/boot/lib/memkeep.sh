@@ -695,7 +695,11 @@ wifi_ssh_busy() {
     ' $_ws_f 2>/dev/null
 }
 _wifi_busy_guard() {
-    if [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || [ -f $W/adb.until ] || wifi_ssh_busy; then
+    if [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || [ -f $W/adb.until ]; then
+        return 0
+    fi
+    # 锁屏休眠关 Wi-Fi 时不被死掉或半开（zombie dropbear）的 SSH 套接字卡住（除非显式设 WIFI_SAVER_SSH_GUARD=1）；亮屏闲置关 Wi-Fi 仍守住活跃 SSH
+    if { [ "${1:-}" != saver ] || [ "${WIFI_SAVER_SSH_GUARD:-0}" = 1 ]; } && wifi_ssh_busy; then
         return 0
     fi
     if [ -f $W/dl.active ]; then
@@ -769,7 +773,7 @@ wifi_saver_off() {
     [ "$_ws_off" = 1 ] || return 0
     [ -f $W/wifi.saveroff ] || [ -f $W/wifi.idleoff ] && return 0
     type wifi_set >/dev/null 2>&1 || return 0
-    _wifi_busy_guard && return 0
+    _wifi_busy_guard saver && return 0
     if type wifi_state >/dev/null 2>&1; then
         _ws_st=$(wifi_state 2>/dev/null)
         [ "$_ws_st" = 1 ] && rm -f $W/wifi.useroff

@@ -69,7 +69,7 @@ input_touch_start() {
     # 边缘手势条的宽度（像素）：120 是按 300 ppi 定的（约 10 mm）；PW2 212 ppi 用 85 才是同样的 10 mm（机型文件 TOUCH_EDGE_PX）。
     # 长按 / 滑动的判定距离按同一比例（120 时就是以前的 60 / 80）
     ge=${TOUCH_EDGE_PX:-120}; case "$ge" in ''|*[!0-9]*) ge=120 ;; esac
-    $VD/bin/veradroid-input $REAL $W/input.log $VD/boot/action.sh --w ${viewWidth:-1272} --h ${viewHeight:-1696} --edge $ge --window ${G_WINDOW:-40} --edge-hold 100 --edge-swipe $((ge * 2 / 3)) --edge-back ${KFB_EDGE_BACK:-1} --corner-ms $cm --flag $W/nogestures --inject $W/inject --gconf $W/gestures --fg $X/fg --touch-stamp $X/lasttouch ${ACCELDEV:+--accel $ACCELDEV --accel-mode ${ACCEL_MODE:-modern}} --rt ${INPUT_RT:-5} $(input_cpufreq_arg) $(rot_args) >$W/input.err 2>&1 &
+    $VD/bin/veradroid-input $REAL $W/input.log $VD/boot/action.sh --w ${viewWidth:-1272} --h ${viewHeight:-1696} --edge $ge --window ${G_WINDOW:-40} --edge-hold 100 --edge-swipe $((ge * 2 / 3)) --edge-back ${KFB_EDGE_BACK:-1} --corner-ms $cm --flag $W/nogestures --inject $W/inject --gconf $W/gestures --fg $X/fg --epd-fifo $X/epd.fifo --touch-stamp $X/lasttouch ${ACCELDEV:+--accel $ACCELDEV --accel-mode ${ACCEL_MODE:-modern}} --rt ${INPUT_RT:-5} $(input_cpufreq_arg) $(rot_args) >$W/input.err 2>&1 &
     echo $! > $W/input.pid
     i=0; while [ $i -lt 20 ]; do
         vt=$(input_sysname veradroid-touch); vk=$(input_sysname veradroid-keys)

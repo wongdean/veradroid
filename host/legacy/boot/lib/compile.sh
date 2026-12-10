@@ -153,7 +153,7 @@ compile_needed() { # pkg [force|stale]
 
 compile_status() { # KEY=value...
     [ -d $X/ctl ] || return 0
-    _cp=$$; read -r _cp _ < /proc/self/stat 2>/dev/null || true
+    _cp=$$; [ -r /proc/self/stat ] && read -r _cp _ < /proc/self/stat 2>/dev/null || true
     { printf '%s\n' "$@"; echo "time=$(date +%s)"; } > "$CST.tmp.$_cp" 2>/dev/null && chmod 644 "$CST.tmp.$_cp" 2>/dev/null && mv -f "$CST.tmp.$_cp" $CST
 }
 # 排队（去重）。$2=force：强制重编
@@ -237,7 +237,6 @@ compile_kick() { # 没有在跑就起一个工作进程（看门狗和 install �
         rm -rf $W/compile.lock; mkdir $W/compile.lock 2>/dev/null || return 0
     fi
     compile_worker </dev/null >>$LOG 2>&1 &
-    echo $! > $W/compile.pid
 }
 
 # 安装 / 卸载应用让路：dex2oat 跑着的时候 PackageManager 一直拿着安装锁（mInstallLock），这期间的安装（传书网页、商店、apps 文件夹）
@@ -421,7 +420,9 @@ compile_babysit_stop() { # 原因 包 日志
 # 编译失败只是应用继续用解释执行，总比让 lowmemorykiller 杀前台应用或让机器换页卡死好。
 compile_light_run() { [ "${CBS_MODE:-}" = verify-at-runtime ]; }
 compile_babysit() { # cmd 的 pid [包]
-    killed=; cbs_miss=; cbs_run=0; cbs_prev=$(cut -d. -f1 /proc/uptime)
+    killed=; cbs_miss=; cbs_run=0; cbs_reniced=" "
+    cbs_prev=$(cut -d. -f1 /proc/uptime)
+    cbs_has_io=0; command -v ionice >/dev/null 2>&1 && cbs_has_io=1
     # 没有能用代码的应用（compile_nocode，开始编之前判断：-f 一开始就把旧 odex 删了）：到了前台 / 起了进程也不停
     nocode=; [ -n "$2" ] && [ -f $W/compile.nocode_now ] && nocode=1
     while kill -0 "$1" 2>/dev/null; do
@@ -477,8 +478,10 @@ compile_babysit() { # cmd 的 pid [包]
             compile_match_pid "$p" "$2" || continue
             for tk in /proc/$p/task/*; do
                 tid=${tk##*/}
+                case "$cbs_reniced" in *" $tid "*) continue ;; esac
                 renice -n 19 -p "$tid" >/dev/null 2>&1
-                command -v ionice >/dev/null 2>&1 && ionice -c 3 -p "$tid" >/dev/null 2>&1
+                [ "$cbs_has_io" = 1 ] && ionice -c 3 -p "$tid" >/dev/null 2>&1
+                cbs_reniced="${cbs_reniced}${tid} "
             done
             if [ "$(mem_avail_mb)" -lt "${COMPILE_ABORT_MB:-40}" ] && [ -z "$killed" ]; then
                 t "compile: memory critically low ($(mem_avail_mb) MB available), aborting dex2oat $p"
@@ -533,6 +536,7 @@ compile_keep_divert() { # dir ext
 # 看守进程（cmd package compile 跑着时在后台）：每 0.2 秒看一次，新建的挪走、原来的放回；已经挪走过而 base.odex 没了（installd 失败
 # 时按路径删的）也马上放回。cmd 结束后按结果收尾（compile_keep_end）。
 compile_keep_guard() { # cmd 的 pid  oat 目录  输出文件
+    ckg_fast=50
     while kill -0 "$1" 2>/dev/null; do
         # 容器冻结（屏保、空闲冻结或回到 Kindle）时 installd/dex2oat 也已暂停：低频休眠，避免 5Hz 空转阻止深睡
         if [ -f $W/frozen ] || [ -f $W/saver_frozen ] || [ -f $W/idlefz ]; then
@@ -541,7 +545,13 @@ compile_keep_guard() { # cmd 的 pid  oat 目录  输出文件
         fi
         compile_keep_divert "$2" odex; compile_keep_divert "$2" art
         [ -f "$2/.vd-new.odex" ] && [ ! -f "$2/base.odex" ] && compile_keep_put "$2" odex
-        usleep 200000 2>/dev/null || sleep 1
+        # 初始 50 轮以 200ms 探测，随后降频至 2s
+        if [ "$ckg_fast" -gt 0 ]; then
+            ckg_fast=$((ckg_fast - 1))
+            usleep 200000 2>/dev/null || sleep 1
+        else
+            sleep 2
+        fi
     done
     compile_keep_end "$2" "$3"
 }
@@ -756,7 +766,7 @@ compile_nap() { # 秒
     return 0
 }
 compile_worker() {
-    cw_pid=$$; read -r cw_pid _ < /proc/self/stat 2>/dev/null || cw_pid=$(sh -c 'echo $PPID' 2>/dev/null || echo $$)
+    cw_pid=$$; { [ -r /proc/self/stat ] && read -r cw_pid _ < /proc/self/stat 2>/dev/null; } || cw_pid=$(sh -c 'echo $PPID' 2>/dev/null || echo $$)
     echo "$cw_pid" > $W/compile.pid
     trap '[ "$(cat $W/compile.pid 2>/dev/null)" = "'"$cw_pid"'" ] && { rm -f $W/compile.pid; rm -rf $W/compile.lock; }' EXIT
     compile_keep_cleanup

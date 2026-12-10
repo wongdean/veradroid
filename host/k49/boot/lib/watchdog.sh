@@ -135,6 +135,7 @@ diag_save() {
         fi
         rm -f $W/diag.busy
     fi
+    chmod -R a+rwX "$d" 2>/dev/null || true
     t "diagnostics saved: $d"
 }
 
@@ -439,7 +440,7 @@ wd_sleep_for() {
     if [ -f $W/saver_frozen ]; then echo 120; return 0; fi
     if [ -f $W/frozen ]; then echo 60; return 0; fi
     if [ -f $W/booted ] && [ ! -f $W/fwd.id ] && [ ! -f $W/adbfwd.id ] &&
-       [ ! -f $X/home/settings.new ] && [ ! -f $X/ctl/settings.new ]; then
+       [ ! -f $X/home/settings.new ] && [ ! -f $X/ctl/settings.new ] && alive $W/cmd.pid; then
         _ws_busy=0
         if [ -f $W/dl.active ]; then
             _ws_dl=$(stat -c %Y "$W/dl.active" 2>/dev/null || stat -f %m "$W/dl.active" 2>/dev/null || echo 0)
@@ -469,24 +470,30 @@ watchdog() {
     [ -n "$SYS" ] && [ -f "$SYS/settings.conf" ] && wd_conf_mt=$(stat -c %Y "$SYS/settings.conf" 2>/dev/null || stat -f %m "$SYS/settings.conf" 2>/dev/null)
     wd_tick=0
     wd_low_t=0
+    wd_low2_t=0
     while :; do
         sleep_for=$(wd_sleep_for)
         sleep $sleep_for
         kill -0 $P 2>/dev/null || { t "system exited"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; break; }
         wd_tick=$((wd_tick + 1))
+        [ -f /mnt/base-us/veradroid/state/keepawake.orig ] && type keepawake_heal >/dev/null 2>&1 && keepawake_heal 2>/dev/null
         wd_low=0
+        wd_low2=0
         wd_up_s=
         [ -r "${WD_UPTIME:-/proc/uptime}" ] && read -r wd_up_s _ < "${WD_UPTIME:-/proc/uptime}" 2>/dev/null
         wd_up_s=${wd_up_s%%.*}
         case "$wd_up_s" in
-            ''|*[!0-9]*) [ $((wd_tick % 3)) -eq 1 ] && wd_low=1 ;;
-            *) if [ "$wd_up_s" -lt "$wd_low_t" ] || [ $((wd_up_s - wd_low_t)) -ge 60 ]; then wd_low=1; wd_low_t=$wd_up_s; fi ;;
+            ''|*[!0-9]*) [ $((wd_tick % 3)) -eq 1 ] && wd_low=1; [ $((wd_tick % 6)) -eq 1 ] && wd_low2=1 ;;
+            *) if [ "$wd_up_s" -lt "$wd_low_t" ] || [ $((wd_up_s - wd_low_t)) -ge 60 ]; then wd_low=1; wd_low_t=$wd_up_s; fi
+               if [ "$wd_up_s" -lt "$wd_low2_t" ] || [ $((wd_up_s - wd_low2_t)) -ge 120 ]; then wd_low2=1; wd_low2_t=$wd_up_s; fi ;;
         esac
         wd_settings_sync
         [ -n "$wd_mt" ] && [ "$wd_mt" -lt 700000 ] 2>/dev/null && { lmk_kernel_tune 2>/dev/null || true; }
-        # 低频维护（每 ≥60 秒；冻结时每轮已经 ≥60 秒）：减少前台阅读时的后台 fork
+        # 低频维护（每 ≥60 秒；log_cap / var_guard / pm_pending_guard 每 ≥120 秒）：减少前台阅读时的后台 fork
         if [ "$wd_low" = 1 ] || [ $sleep_for -ge 60 ]; then
             host_oom_protect
+        fi
+        if [ "$wd_low2" = 1 ] || [ $sleep_for -ge 60 ]; then
             log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536
             var_guard; pm_pending_guard
         fi
@@ -551,13 +558,13 @@ watchdog() {
             [ "$wd_low" = 1 ] && [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
             [ "$wd_low" = 1 ] && [ -f $W/booted ] && type logd_idle_sync >/dev/null 2>&1 && logd_idle_sync
         fi
-        type bat_log >/dev/null 2>&1 && bat_log
+        { [ "$wd_low2" = 1 ] || [ $sleep_for -ge 60 ]; } && type bat_log >/dev/null 2>&1 && bat_log
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0
         elif [ ! -f $W/idlefz ]; then bat_poke_tick; fi
         # 无线调试到时间自动关（webadmin.sh）。冻结时跳过，解冻后每 >=60s 触发
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ "$wd_low" = 1 ] && type wa_adb_tick >/dev/null 2>&1 && wa_adb_tick; }
-        # 系统盘快满了就自动扩（storage.sh）。冻结时不做。
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ "$wd_low" = 1 ] && type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
+        # 系统盘快满了就自动扩（storage.sh）。冻结时不做，每 >=120s 检查。
+        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { [ "$wd_low2" = 1 ] && type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
         # 书 / 媒体目录放在 Kindle 空间时，vfat 掉线要把目录盖成只读空目录（media.sh）
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || { type media_guard >/dev/null 2>&1 && media_guard; }
         # 桌面的备用通道（fix/input-display-1126）：ctl/cmd 没人读时，桌面把用户点的 回 Kindle / 重启 / 关机 / 诊断 写成它自己目录里的

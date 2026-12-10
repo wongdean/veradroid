@@ -15,12 +15,16 @@ VD=${VD:-/mnt/base-us/veradroid}
 W=/dev/shm/veradroid
 X=$W/kfb
 SYS=/mnt/base-us/system/veradroid
+# poke 快速通道：跳过日志、模型配置和 settings.conf 加载
+if [ "$1" = poke ]; then
+    [ -f "$X/ctl/sleep" ] || [ -f "$W/saver_frozen" ] && exit 0
+    touch "$W/lastinput" 2>/dev/null
+    exec lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null
+fi
 # 日志在内存盘里：不记 poke（每次触摸一条），超过 64 KB 就截掉前一半
 AL=/dev/shm/veradroid-actions.log
-if [ "$1" != poke ]; then
-    [ -f "$AL" ] && [ "$(wc -c < $AL 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 $AL > $AL.tmp 2>/dev/null && mv -f $AL.tmp $AL; }
-    echo "[$(date +%T)] action $1 $2" >> $AL
-fi
+[ -f "$AL" ] && [ "$(wc -c < $AL 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 $AL > $AL.tmp 2>/dev/null && mv -f $AL.tmp $AL; }
+echo "[$(date +%T)] action $1 $2" >> $AL
 _m=$(cat "$SYS/model" "$X/model" 2>/dev/null | head -n 1)
 [ -n "$_m" ] && [ -f "$VD/models/$_m.conf" ] && . "$VD/models/$_m.conf"
 [ -f $SYS/settings.conf ] && . $SYS/settings.conf
@@ -170,6 +174,4 @@ case "$1" in
     hint)   case "$2" in back) POS=b; hint back "BACK|返回" ;; esac ;;   # 底边上滑 / 双指左右滑：返回键已经由 veradroid-input 发出
     auto-rotate-0|auto-rotate-90|auto-rotate-180|auto-rotate-270)
             send "rotate ${1#auto-rotate-}" ;;
-    poke)   touch $W/lastinput 2>/dev/null   # 最近一次触摸（后台预编译据此判断“有人在用”，compile.sh）
-            lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
 esac

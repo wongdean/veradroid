@@ -263,6 +263,7 @@ static int scroll_style = 1;
 static void set_rt(int prio, const char *who);
 static int scroll_a2 = 0;    /* SCROLLWFM 1 / --scroll-a2 1: touch-scroll frames go out as A2 instead of DU */
 static int scroll_on = 0, scroll_frames = 0, scroll_dirty = 0, g_scroll = 0, scroll_raw_y8 = 0;
+static int g_scroll_gray = 0;             /* temporary SKIP_CFA during a fast color-panel push */
 static long long scroll_t_on = 0, scroll_t_off = 0, scroll_last = 0;
 static unsigned long n_scroll_frames = 0, n_scroll_clean = 0, n_scroll_held = 0;
 #define SCROLL_FLING_GAP 400
@@ -486,6 +487,16 @@ static int edge_strip(int x0, int y0, int x1, int y1)
 static long long hint_until;
 static long long noflip_until = 0;   /* NOFLIP <ms>: VeraIME's keyboard is coming up */
 static long long now_ms(void);
+/* QQ 群 #141 (KPW4, 微信读书段评): scrolling the paragraph comments up / down played the left / right page-turn animation.
+   Only real page turns animate: a horizontal swipe or a side tap (DIR 2 / 3 / 12 / 13). A vertical swipe (DIR 0 / 1) or a
+   drag that ended without a horizontal direction (SCROLL 1 with no DIR after it: slow drags of more than 800 ms send no
+   DIR) blocks the page-turn animation for the changes that follow it, until the next horizontal turn or VSWIPE_BLOCK_MS. */
+#define VSWIPE_BLOCK_MS 2500
+static long long vswipe_t = 0;       /* last vertical swipe / drag; 0 = the last gesture was a horizontal turn */
+static int vswipe_block(void)
+{
+    return vswipe_t && now_ms() - vswipe_t < VSWIPE_BLOCK_MS;
+}
 static int page_like(int x0, int y0, int x1, int y1, int rows)
 {
     long long t = now_ms();
@@ -556,6 +567,7 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
         return 1;
     }
     if (anim_mode == 0) return 0;
+    if (vswipe_block()) return 0;   /* #141: a vertical swipe / scroll is never a page turn */
     if (anim_steps < 1) anim_steps = 1;
     if (anim_steps > MTK_MAX_SWIPE) anim_steps = MTK_MAX_SWIPE;
     int want = one || ((long)w * h > (long)W * H * anim_min_pct / 100);
@@ -588,6 +600,7 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
 static int imx_swipe_draw(const uint8_t *gray_src, int x, int y, int w, int h, FBInkConfig *c, int flash)
 {
     if (g_is_mtk || flash || anim_mode <= 0) return 0;
+    if (vswipe_block()) return 0;   /* #141: a vertical swipe / scroll is never a page turn */
     if ((long)w * h <= (long)W * H * anim_min_pct / 100) return 0;
     int n = anim_steps / 2;
     if (n < 4) n = 4;
@@ -1255,15 +1268,29 @@ static void rgba_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8
         }
         return;
     }
+    /* 16x16 cache-friendly tiled transpose: sequential reads from src, sequential writes to dst */
+    uint8_t blk[16][16];
     for (int j0 = 0; j0 < h; j0 += 16) {
-        int j1 = j0 + 16 < h ? j0 + 16 : h;
-        for (int i = 0; i < w; i++) {
-            int lx = x + i;
-            for (int j = j0; j < j1; j++) {
-                int ly = y + j;
-                const uint8_t *p = src + (size_t)ly * stride + (size_t)lx * 4;
-                size_t o = g_rot == 90 ? (size_t)lx * W + (VW - 1 - ly) : (size_t)(H - 1 - lx) * W + ly;
-                dst[o] = lut[(77u * p[0] + 151u * p[1] + 28u * p[2]) >> 8];
+        int jn = (j0 + 16 < h) ? 16 : (h - j0);
+        for (int i0 = 0; i0 < w; i0 += 16) {
+            int in = (i0 + 16 < w) ? 16 : (w - i0);
+            for (int jj = 0; jj < jn; jj++) {
+                const uint8_t *p = src + (size_t)(y + j0 + jj) * stride + (size_t)(x + i0) * 4;
+                for (int ii = 0; ii < in; ii++, p += 4)
+                    blk[jj][ii] = lut[(77u * p[0] + 151u * p[1] + 28u * p[2]) >> 8];
+            }
+            if (g_rot == 90) {
+                for (int ii = 0; ii < in; ii++) {
+                    uint8_t *row = dst + (size_t)(x + i0 + ii) * W + (VW - 1 - (y + j0));
+                    for (int jj = 0; jj < jn; jj++)
+                        row[-jj] = blk[jj][ii];
+                }
+            } else {
+                for (int ii = 0; ii < in; ii++) {
+                    uint8_t *row = dst + (size_t)(H - 1 - (x + i0 + ii)) * W + (y + j0);
+                    for (int jj = 0; jj < jn; jj++)
+                        row[jj] = blk[jj][ii];
+                }
             }
         }
     }
@@ -1945,10 +1972,22 @@ static int region_has_chroma(const uint8_t *rgba, int stride_px, int w, int h)
     return n > 0 && ch * 250 >= n;
 }
 
+static void note_clean_region(int x, int y, int w, int h, long long now)
+{
+    if (!cl_valid) { cl_x0 = x; cl_y0 = y; cl_x1 = x + w; cl_y1 = y + h; cl_valid = 1; }
+    else {
+        if (x < cl_x0) cl_x0 = x;
+        if (y < cl_y0) cl_y0 = y;
+        if (x + w > cl_x1) cl_x1 = x + w;
+        if (y + h > cl_y1) cl_y1 = y + h;
+    }
+    cl_last = now;
+}
+
 static int push_y8(const uint8_t *buf, const uint8_t *rgba_buf, int x, int y, int w, int h, int mode)
 {
     int use_color = rgba_buf != NULL;
-    int bw_fast_cfa = 0;
+    int bw_fast_cfa = g_scroll_gray;
     if (use_color && mode != M_FULL && !region_has_chroma(rgba_buf, w, w, h)) {
         use_color = 0;
         bw_fast_cfa = 1;
@@ -2133,14 +2172,7 @@ after_draw:;
             qp_note(buf, x, y, w, h, full_qp, lowq, t0, ib_done, ib_nt, ib_x0, ib_y0, ib_x1, ib_y1);
         }
         if ((c.wfm_mode == WFM_DU || c.wfm_mode == WFM_A2) && mode != M_CLEAN) {          /* remember what was drawn 1-bit, for CLEAN */
-            if (!cl_valid) { cl_x0 = x; cl_y0 = y; cl_x1 = x + w; cl_y1 = y + h; cl_valid = 1; }
-            else {
-                if (x < cl_x0) cl_x0 = x;
-                if (y < cl_y0) cl_y0 = y;
-                if (x + w > cl_x1) cl_x1 = x + w;
-                if (y + h > cl_y1) cl_y1 = y + h;
-            }
-            cl_last = t0;
+            note_clean_region(x, y, w, h, t0);
         } else if (cl_valid && x <= cl_x0 && y <= cl_y0 && x + w >= cl_x1 && y + h >= cl_y1) cl_valid = 0;   /* a gray refresh covered it */
     } else if (color_du_skip) {
         g_cfa = saved_cfa;
@@ -2187,7 +2219,7 @@ static void push_region_src(const uint8_t *src_y8, int x0, int y0, int x1, int y
         buf = reg_buf;
     }
     const uint8_t *rbuf = NULL;
-    if (color_active()) {
+    if (color_active() && !g_scroll_gray) {
         static uint8_t *reg_rgba = NULL;
         static size_t reg_rgba_cap = 0;
         if (w == W) {
@@ -2297,8 +2329,11 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     }
     int use_color = color_active();
     int is_y8 = (page == PAGE_Y8 && fby8_ok() && !use_color);
-    if (detect_dark_frame(shm, page, is_y8)) {
-        ly0 = 0; ly1 = LH; py0 = 0; py1 = H;
+    /* Only sample dark-frame when not fast-scrolling and dirty band >= 25% of screen (or full redraw) */
+    if (!fast_scroll && (force_full || !prev_valid || (ly1 - ly0) >= LH / 4)) {
+        if (detect_dark_frame(shm, page, is_y8)) {
+            ly0 = 0; ly1 = LH; py0 = 0; py1 = H;
+        }
     }
     int y8_zerocopy = is_y8 && !g_rot && prev_valid && !force_full && !fr_valid && !bg_dirty && !newwin_until &&
                       ((fast_scroll && !g_invert) || (!fast_scroll && lut_is_id && (!lf_on || g_dark_frame)));
@@ -2332,8 +2367,16 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         if (fast_scroll) {
             rgba_to_y8_fast(page_base(shm, page), W * 4, 0, py0, W, py1 - py0, cur_y8 + (size_t)py0 * W);
             if (use_color) {
-                /* during fast DU scroll, also keep cur_rgba synced with grayscale or raw copy; cleanup pass re-converts full color */
-                rgba_to_color(page_base(shm, page), W * 4, 0, py0, W, py1 - py0, cur_rgba + (size_t)py0 * W * 4, cur_y8 + (size_t)py0 * W);
+                /* Equal-luma frames can still change chroma. Include the announced rows in the settled color pass. */
+                int y0 = py0 & ~3, y1 = (py1 + 3) & ~3;
+                if (y1 > H) y1 = H;
+                if (y1 - y0 < 8) {
+                    if (y0 + 8 <= H) y1 = y0 + 8;
+                    else { y0 = H > 8 ? H - 8 : 0; y1 = H; }
+                }
+                note_clean_region(0, y0, W, y1 - y0, tc0);
+                scroll_last = tc0;
+                scroll_dirty = 1;
             }
             scroll_raw_y8 = 1;
         } else if (use_color) {
@@ -2385,7 +2428,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         const uint8_t *a = y8_zerocopy ? (fby8map + (size_t)y * W) : (cur_y8 + (size_t)y * W);
         const uint8_t *b = prev_y8 + (size_t)y * W;
         int xa = 0, xb = W - 1;
-        if (use_color) {
+        if (use_color && !fast_scroll) {
             const uint32_t *a4 = (const uint32_t *)(cur_rgba + (size_t)y * W * 4);
             const uint32_t *b4 = (const uint32_t *)(prev_rgba + (size_t)y * W * 4);
             if (!diff_row_rgba(a4, b4, W, &xa, &xb)) continue;
@@ -2477,7 +2520,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
                 total * 100 / ((long)W * H), flip_total * 100 / ((long)W * H),
                 (td1.tv_sec - td0.tv_sec) * 1000000L + (td1.tv_nsec - td0.tv_nsec) / 1000, now_ms() - tc0);
     if (nc == 0) { fr_valid = 0; bg_dirty = 0; return 0; }    /* nothing changed */
-    g_scroll = mode == M_AUTO && scroll_active(now_ms());
+    g_scroll = fast_scroll || (mode == M_AUTO && scroll_active(now_ms()));
     if (newwin_until && mode == M_AUTO && !g_scroll) {    /* NEWWIN: the new app's first page gets a full flash */
         if (now_ms() >= newwin_until) newwin_until = 0;
         else if (flip_total * 100 >= (long)W * H * page_pct) {
@@ -2578,7 +2621,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         anim_bbox_area = (long)(abx1 - abx0) * (aby1 - aby0);
     }
     if ((g_is_mtk || anim_mode > 0) && !(g_is_mtk && (g_invert || g_dark_frame)) && mode != M_FULL && !g_scroll &&
-        ((g_is_mtk && anim_next && once_dir >= 0) || (anim_mode > 0 && flip_count_on && t_now >= noflip_until &&
+        ((g_is_mtk && anim_next && once_dir >= 0) || (anim_mode > 0 && flip_count_on && t_now >= noflip_until && !vswipe_block() &&
                        page_like(vbx0, vby0, vbx1, vby1, vrows) &&
                        (flip_total > (long)W * H * anim_min_pct / 100 ||
                         (anim_bbox_area > (long)W * H * anim_min_pct / 100 &&
@@ -2639,7 +2682,9 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         if (g_tlog) fprintf(stderr, "[%lld] epd: scroll frame %d%s\n", now_ms(), scroll_frames, scroll_on ? "" : " (fling)");
     }
     const uint8_t *push_src = y8_zerocopy ? fby8map : cur_y8;
+    g_scroll_gray = fast_scroll && use_color;
     for (int i = 0; i < nc; i++) push_region_src(push_src, cx0[i], cy0[i], cx1[i], cy1[i], mode);
+    g_scroll_gray = 0;
     fr_valid = 0; bg_dirty = 0;
     frame_big = 0; frame_sheet = 0; g_burst = 0; g_scroll = 0;
     return 0;
@@ -2777,9 +2822,9 @@ static void bg_restore(void)
             memcpy(rtmp + (size_t)j * w * 4, prev_rgba + ((size_t)(bg_py0 + j) * W + bg_px0) * 4, (size_t)w * 4);
     }
     g_cleaning = 1;
-    /* inverted: M_CLEAN is skipped in push_y8 (it assumes the panel already holds prev_y8);
+    /* inverted or dark frame: M_CLEAN is skipped in push_y8 (it assumes the panel already holds prev_y8);
        here the badge overwrote the panel, so use M_REAGL which set_wfm downgrades to non-flashing GL16 PARTIAL. */
-    push_y8(tmp, rtmp, bg_px0, bg_py0, w, h, g_invert ? M_REAGL : M_CLEAN);
+    push_y8(tmp, rtmp, bg_px0, bg_py0, w, h, (g_invert || g_dark_frame) ? M_REAGL : M_CLEAN);
     g_cleaning = 0;
     free(tmp);
     free(rtmp);
@@ -3086,7 +3131,7 @@ static void stylus_flush_box(const struct st_seg *segs, int nseg)
         return;
     }
 
-    uint8_t ink = g_invert ? 255 : 0;
+    uint8_t ink = (g_invert || g_dark_frame) ? 255 : 0;
     for (int s = 0; s < nseg; s++) {
         int x0 = segs[s].x0, y0 = segs[s].y0, x1 = segs[s].x1, y1 = segs[s].y1, r = segs[s].r;
         int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
@@ -3423,6 +3468,13 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 int x0 = cl_x0, y0 = cl_y0, x1 = cl_x1, y1 = cl_y1;
                 int big = (long)(x1 - x0) * (y1 - y0) > (long)W * H * 6 / 10;
                 cl_valid = 0; burst_dirty = 0; scroll_dirty = 0; scroll_frames = 0; n_scroll_clean++;
+                int clean_y8 = last_page == PAGE_Y8 && !color_active() && fby8_ok();
+                if ((long)(x1 - x0) * (y1 - y0) >= (long)W * H / 4 &&
+                    detect_dark_frame(fbmem, last_page, clean_y8)) {
+                    qp_valid = 0; qp_n = 0; qp_lowq = 0;
+                    show_page(fbmem, last_page, M_REAGL, 1, 0, 0);
+                    continue;
+                }
                 if (scroll_raw_y8) {
                     scroll_raw_y8 = 0;
                     if (!g_rot) {
@@ -3472,8 +3524,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 int qin = qp_due() && qp_x0 >= x0 && qp_y0 >= y0 && qp_x1 <= x1 && qp_y1 <= y1;
                 const uint8_t *csrc = (last_page == PAGE_Y8 && !color_active() && prev_valid) ? prev_y8 : cur_y8;
                 g_cleaning = 1;
+                int cm = (g_invert || g_dark_frame) ? M_REAGL : (qin ? M_QPASS : M_CLEAN);
                 if (big) push_region_src(csrc, 0, 0, W, H, M_REAGL);
-                else push_region_src(csrc, x0, y0, x1, y1, qin ? M_QPASS : M_CLEAN);
+                else push_region_src(csrc, x0, y0, x1, y1, cm);
                 g_cleaning = 0;
                 if (big || qin) { qp_valid = 0; qp_n = 0; qp_lowq = 0; qp_done = nowt; }
             }
@@ -3608,8 +3661,12 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                    Older vinput binaries sent "DIR x 12" and silently overrode the 6-step setting. */
                 int d = anim_dir;
                 if (sscanf(line + 3, "%d", &d) >= 1) {
-                    if (d >= 0 && d <= 3) { anim_dir_raw = d; anim_dir = d; }
-                    else if (d >= 10 && d <= 13) { anim_dir_raw = d; anim_dir = d - 10; }
+                    /* #141: a vertical swipe (0 = down, 1 = up) only blocks the page-turn animation; it no longer
+                       becomes the direction of the next animated page (mode 1 slid pages up / down, mode 6 / 7
+                       turned it into a left / right turn) */
+                    if (d == 0 || d == 1) vswipe_t = now_ms();
+                    else if (d == 2 || d == 3) { anim_dir_raw = d; anim_dir = d; vswipe_t = 0; }
+                    else if (d >= 10 && d <= 13) { anim_dir_raw = d; anim_dir = d - 10; vswipe_t = 0; }
                 }
             }
             else if (!strncmp(line, "ANIMHOLD", 8)) {   /* ANIMHOLD <ms>: page-slide hold quiet window (0 = off); checked before ANIM */
@@ -3668,6 +3725,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             else if (!strncmp(line, "SCROLL ", 7)) {
                 int v = atoi(line + 7);
                 long long t = now_ms();
+                if (v) vswipe_t = t;        /* #141: a drag is not a page turn unless a horizontal DIR follows at the lift */
                 if (scroll_delay_ms <= 0) { /* off */ }
                 else if (v && !scroll_on) { scroll_on = 1; scroll_t_on = t; scroll_frames = 0; if (tlog) fprintf(stderr, "[%lld] epd: scroll begin\n", t); }
                 else if (!v && scroll_on) {

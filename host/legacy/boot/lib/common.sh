@@ -273,12 +273,13 @@ wifi_set() { # 0|1
     wd=$(wifi_dis wifi)
     if [ -n "$wd" ]; then
         wn=$(wifi_dis wan); [ "$1" = 1 ] && wv=0 || wv=1
-        echo "{ wan = (${wn:-0}), wifi = ($wv) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || return $?
+        _wsr=0
+        echo "{ wan = (${wn:-0}), wifi = ($wv) }" | vd_timeout 5 lipc-hash-prop com.lab126.cmd disableInterfaces >/dev/null 2>&1 || _wsr=$?
+        [ "$1" = 0 ] && [ "$_wsr" != 0 ] && vd_timeout 5 lipc-set-prop -i com.lab126.wifid enable 0 >/dev/null 2>&1 || true
         if [ "$1" = 1 ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)" = 0 ]; then
-            vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1
-        else
-            return 0
+            vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable 1 || return $?
         fi
+        return $_wsr   # disableInterfaces 没写成就报失败（调用方据此不记 wifi.idleoff 等），关失败时兜底停掉 wifid
     else vd_timeout 5 lipc-set-prop -i com.lab126.cmd wirelessEnable "$1"; fi
 }
 # 只修“不一致”：Kindle 认为 Wi-Fi 开着，wifid 却停着（原系统显示开着却搜不到网络、重启也不好）；Kindle 认为关着时不动。

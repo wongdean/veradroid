@@ -9,7 +9,7 @@ for h in pw6 k49; do
     S=$R/host/$h/boot/lib/settings.sh; C=$R/host/$h/boot/lib/container.sh
     need "$S" '^    KFB_SWIPE=1 ' "$h: KFB_SWIPE default 1"
     need "$S" '= kt6 \] && KFB_SWIPE=2' "$h: kt6 defaults to KFB_SWIPE=2"
-    need "$S" 'epd_send SWIPEOK \$\{KFB_SWIPE:-1\}' "$h: settings_apply sends SWIPEOK"
+    need "$S" 'SWIPEOK %s|epd_send SWIPEOK \$\{KFB_SWIPE:-1\}' "$h: settings_apply sends SWIPEOK"
     [ "$(grep -c 'KFB_ANIM_MIN KFB_SWIPE KFB_PWRDOWN' "$S")" = 2 ] || { echo "FAIL $h: KFB_SWIPE not in the publish + apply key lists"; fail=1; }
     need "$C" '--swipe \$\{KFB_SWIPE:-1\}' "$h: container.sh starts the bridge with --swipe"
     # the kt6 default comes before settings.conf (the user's choice wins)

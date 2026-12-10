@@ -901,8 +901,9 @@ run_in_ns() {
         # 改标志传不过去；Android 的 toybox mount 也做不了 remount。只读做不到就不绑：宁可 Android 里暂时看不到书库。
         if [ -d /mnt/base-us/documents ] && [ -d $R$KLIB_MP ] && klib_dir $R/data; then
             # 加密用户分区时可写层要用的解密视图（见 common.sh 的 KLIB_FSP）；用不用由 klib_rw 开机后试读决定
-            fsp=$(klib_fsp_src) && [ -d $R$KLIB_FSP ] && mount --bind "$fsp" $R$KLIB_FSP 2>/dev/null
+            fsp=$(klib_fsp_src) && [ -d $R$KLIB_FSP ] && mount --bind "$fsp" $R$KLIB_FSP 2>/dev/null && { type klib_protect >/dev/null 2>&1 && klib_protect $R$KLIB_FSP; }
             if mount --bind /mnt/base-us/documents $R$KLIB_MP; then
+                type klib_protect >/dev/null 2>&1 && klib_protect $R$KLIB_MP     # Downloads / dictionaries 只读（common.sh）
                 if mount --bind /mnt/base-us/documents $R$KLIB && ! mount -o remount,ro,bind $R$KLIB; then
                     umount $R$KLIB; echo "veradroid: cannot bind the Kindle library read-only, NOT bound into Android" >&2
                 fi

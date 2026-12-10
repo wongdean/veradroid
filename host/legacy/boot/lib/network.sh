@@ -378,6 +378,7 @@ net_heal() {
     net_frozen && { t "net check ($nh_why): android frozen/saver while waiting, skipping"; return 0; }
     net_host_up || { t "net check ($nh_why): kindle has no network itself, nothing to do"; net_offline_sync none; return 0; }
     net_offline_sync online
+    type status_write >/dev/null 2>&1 && ( status_write ) </dev/null >/dev/null 2>&1 3>&- &
     net_sig > $W/netheal.sig 2>/dev/null     # 这次检查开始时的网络：探测失败后和现在比，变了就是 Wi-Fi 在探测的时候被重建，不是真断网
     # chroot：给 Android 的那份（DNS 等）按 Kindle 现在的重写，但只在默认路由还在同一块网卡上时（Wi-Fi 断着、走 USB 网络的那一刻
     # 写进去的 iface=usb0 会让以太网服务一直等一块它不跟踪的网卡：模拟器实测）
@@ -484,10 +485,12 @@ net_watch_tick() {
         if [ ! -f $W/net.sig ]; then
             echo "$nw_s" > $W/net.sig; echo "$nw_now start" > $W/net.last
             net_offline_sync "$nw_s"
+            type status_write >/dev/null 2>&1 && ( status_write ) </dev/null >/dev/null 2>&1 3>&- &
             return 0   # 这次运行的第一轮：只记下来（若已断网则先同步停掉 slirp/eth0）
         fi
         echo "$nw_s" > $W/net.sig
         net_offline_sync "$nw_s"
+        type status_write >/dev/null 2>&1 && ( status_write ) </dev/null >/dev/null 2>&1 3>&- &
         [ "$nw_s" = none ] || { t "net: kindle network changed: $nw_s"; net_heal_kick change; }
         return 0
     fi

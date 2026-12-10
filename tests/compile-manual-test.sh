@@ -74,6 +74,13 @@ run() {
         adb_sh() { echo "$*" >> $T/adb; case "$*" in "am kill "*) [ -f $T/killable ] && rm -f $T/running.${*#am kill } ;; esac; return 0; }
         adb_sh_t() { shift; adb_sh "$@"; }
         sleep() { echo $(( $(cat $T/up) + 2 )) > $T/up; echo x >> $T/naps; [ "$(grep -c . $T/naps)" -ge 80 ] && exit 3; command sleep 0.01; }
+        # Mock the worker waits for control-flow tests. The wake tests below use the real wait and signal handler.
+        if [ "${VD_TEST_REAL_NAP:-0}" = 1 ]; then
+            unset -f sleep
+        else
+            compile_nap() { cn_n=${1:-2}; while [ "$cn_n" -gt 0 ]; do sleep 2; cn_n=$((cn_n - 2)); done; }
+        fi
+        compile_ss_settling() { return 1; }
         pgrep() { return 1; }
         compile_fg() { cat $T/fg 2>/dev/null; }
         compile_session_pending() { return 1; }; compile_held() { return 1; }
@@ -91,7 +98,7 @@ run() {
         compile_restore_next() { return 1; }
         '"$1" $C
 }
-reset() { rm -rf $T/emptied $T/odex.after $T/preempted $T/log $T/adb $T/kicks $T/compiled $T/modes $T/dex.* $T/prof.* $T/sys/data/.vd-compile.log $T/naps $T/fg $T/active $T/batt_low $T/mem $T/stale $T/lowmem $T/killable $T/worker $T/running.* $T/filter.* $T/w/* $T/x/ctl/* 2>/dev/null; echo 1000 > $T/up; }
+reset() { unset VD_TEST_REAL_NAP 2>/dev/null || true; rm -rf $T/emptied $T/odex.after $T/preempted $T/log $T/adb $T/kicks $T/compiled $T/modes $T/dex.* $T/prof.* $T/sys/data/.vd-compile.log $T/naps $T/fg $T/active $T/batt_low $T/mem $T/stale $T/lowmem $T/killable $T/worker $T/running.* $T/filter.* $T/w/* $T/x/ctl/* 2>/dev/null; echo 1000 > $T/up; }
 allspeed() { for p in com.tencent.weread.eink com.nononsenseapps.feeder com.duokan.einkreader; do echo speed > $T/filter.$p; done; }
 
 # m1
@@ -168,12 +175,31 @@ run 'COMPILE_MANUAL_RUNWAIT_S=0; compile_worker'
 case "$(st msg)" in *划掉*) ;; *) fail "m5: 512 MB: msg does not say how to start now: $(st msg)" ;; esac
 echo "m5b ok: 1 GB compiles a background app that would not end; 512 MB waits and says how to start now"
 
-# m6: compile_nap returns early on compile.wake
+# m6: a wake posted just before sleeping is consumed without starting a timer.
 reset
-run 'sleep() { echo x >> $T/naps; [ "$(grep -c . $T/naps)" = 3 ] && : > $W/compile.wake; command sleep 0.01; }; compile_nap 300'
-[ "$(grep -c . $T/naps)" = 3 ] || fail "m6: compile_nap slept $(grep -c . $T/naps) times, want 3 (woken after the third)"
-[ -f $T/w/compile.wake ] && fail "m6: wake flag not consumed"
-echo "m6 ok: a waiting worker wakes on compile.wake"
+( VD_TEST_REAL_NAP=1 run ': > "$W/compile.wake"; sleep() { : > "$T/naps"; }; compile_nap 300' )
+[ ! -f "$T/naps" ] && [ ! -f "$T/w/compile.wake" ] || fail "m6: pending wake did not skip the wait"
+
+# A manual wake must interrupt the current wait and be harmless during ordinary worker work.
+reset
+( VD_TEST_REAL_NAP=1 run 'compile_keep_cleanup() {
+         kill -USR1 "$cw_pid"
+         : > "$W/compile.wake"
+         compile_nap 30
+         ( command sleep 0.1; : > "$W/compile.wake"; kill -USR1 "$cw_pid" ) &
+         compile_nap 30
+         [ ! -f "$W/compile.wake" ] && : > "$T/naps"
+     }
+     compile_worker' ) &
+worker_test=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$T/naps" ] && break; sleep 0.1; done
+if [ ! -f "$T/naps" ]; then
+    worker_pid=$(cat "$T/w/compile.pid" 2>/dev/null)
+    [ -z "$worker_pid" ] || kill "$worker_pid" 2>/dev/null
+    fail "m6: USR1 did not reach a living worker or interrupt its sleep"
+fi
+wait "$worker_test"
+echo "m6 ok: a waiting worker wakes immediately on USR1 + compile.wake"
 
 # m7: a busy abort during a manual start ends the manual start
 reset; date +%s > $T/w/compile.manual; mkdir -p $T/sys/data/app/com.tencent.weread.eink-1; echo Failure > $T/out

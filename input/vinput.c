@@ -391,11 +391,15 @@ static void action(const char *name, const char *arg)
     /* children are reaped by SIGCHLD ignore */
 }
 
-/* back gesture: the key for Android, and "hint back" so the host shows its on-screen badge (action.sh, GESTURE_HINT) */
+static int epd_cmd_try(const char *line);
+/* back gesture: the key for Android, and "hint back" badge directly via epd.fifo (zero-fork; fallback to action.sh) */
 static void back_key(void)
 {
     key_tap(KEY_BACK);
-    if (G_HINT) action("hint", "back");
+    if (G_HINT) {
+        if (!epd_cmd_try("BADGE 800 b back BACK|\xe8\xbf\x94\xe5\x9b\x9e\n"))
+            action("hint", "back");
+    }
 }
 
 /* ---- touch state ---- */
@@ -666,23 +670,26 @@ static void flush_held(void)
    reopens transparently if the display bridge restarts (EPIPE / EBADF). */
 static const char *EPDF = "/dev/shm/veradroid/kfb/epd.fifo";   /* --epd-fifo */
 static int epd_fd = -1;
-static void epd_cmd(const char *line)
+static int epd_cmd_try(const char *line)
 {
     size_t len = strlen(line);
     if (epd_fd < 0) epd_fd = open(EPDF, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (epd_fd < 0) return;
-    if (write(epd_fd, line, len) < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            close(epd_fd);
-            epd_fd = open(EPDF, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-            if (epd_fd >= 0) {
-                if (write(epd_fd, line, len) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                    close(epd_fd);
-                    epd_fd = -1;
-                }
-            }
-        }
+    if (epd_fd < 0) return 0;
+    if (write(epd_fd, line, len) >= 0) return 1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    close(epd_fd);
+    epd_fd = open(EPDF, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (epd_fd < 0) return 0;
+    if (write(epd_fd, line, len) >= 0) return 1;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        close(epd_fd);
+        epd_fd = -1;
     }
+    return 0;
+}
+static void epd_cmd(const char *line)
+{
+    (void)epd_cmd_try(line);
 }
 /* 给显示桥一个方向提示（下一次大面积变化用哪边滑入），不强制动画 */
 static void epd_dir(int dir)

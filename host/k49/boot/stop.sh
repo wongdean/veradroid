@@ -124,7 +124,9 @@ for p in $ps; do kill -9 $p 2>/dev/null; done
 kmsg "helpers and container killed"
 for p in $(pgrep -f "^[^ ]*slirp4netns .*--api-socket $W/slirp.sock" 2>/dev/null); do kill $p 2>/dev/null; done
 for f in guard watchdog sleep lipc usb cmd boot afterboot slirp shutw compile aot; do rm -f $W/$f.pid; done
-rm -rf $W/ss.pid $W/prefault.done $W/prefault.d $W/prefault.pid $W/aot.out $W/compile.manual $W/compile.wake $W/compile.mkill.* $W/compile.stale $W/compile.lock $W/compile.queue $W/compile.total $W/compile.index $W/booted $W/pkglist.stamp $W/wifi.rx $W/wifi.busy $W/wifi.dl
+# 锁屏编译时关掉的屏保（compile.sh compile_lock_begin）：停的时候改回原值
+[ -f $W/compile.pss ] && { lipc-set-prop -i com.lab126.powerd preventScreenSaver "$(cat $W/compile.pss)" >/dev/null 2>&1 & sleep 1; kill $! 2>/dev/null; rm -f $W/compile.pss; }
+rm -rf $W/ss.pid $W/prefault.done $W/prefault.d $W/prefault.pid $W/aot.out $W/compile.manual $W/compile.wake $W/compile.mkill.* $W/compile.stale $W/compile.lock $W/compile.queue $W/compile.total $W/compile.index $W/kfb/ctl/compile.lockui $W/installing $W/compile.hold $W/dl.active $W/booted $W/pkglist.stamp $W/wifi.rx $W/wifi.busy $W/wifi.dl
 [ -n "$STALE" ] || [ "${VD_KEEP_RETRY:-0}" = 1 ] || rm -f $W/boot.retry
 input_stop
 display_stop

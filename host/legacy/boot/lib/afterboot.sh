@@ -615,9 +615,12 @@ lmk_tune() {
 }
 
 ota_temp_cleanup() {
+    # 以前存的诊断里有删不掉的子目录（见 watchdog.sh diag_save，反馈 #154）：开机后放开一次
+    [ -n "${SYS:-}" ] && [ -d "$SYS/data/media/0/Diagnostics" ] && chmod -R a+rwX "$SYS/data/media/0/Diagnostics" 2>/dev/null
     [ -n "${SYS:-}" ] && [ -d "$SYS/data" ] && {
-        rm -rf "$SYS/data/app"/vmdl*.tmp 2>/dev/null || true
-        rm -f "$SYS/data/local/tmp"/*.apk "$SYS/data/local/tmp"/*.tar.gz "$SYS/data/local/tmp"/aot-*.tar.gz 2>/dev/null || true
+        # 只删 30 分钟以前的：Android 起来以后跑，正在装的应用不能删
+        find "$SYS/data/app" -maxdepth 1 -name "vmdl*.tmp" -mmin +30 -exec rm -rf {} \; 2>/dev/null || true
+        find "$SYS/data/local/tmp" -maxdepth 1 \( -name "*.apk" -o -name "*.tar.gz" \) -mmin +30 -exec rm -f {} \; 2>/dev/null || true
     }
     [ -n "${VD:-}" ] && {
         rm -f "$VD/state"/ota-*.tar.gz 2>/dev/null || true

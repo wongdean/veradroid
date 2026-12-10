@@ -425,14 +425,14 @@ settings_apply() {
     fi
     # ANIM 必须先于 SET：显示桥收到 SET 会立刻重绘，若 ANIM 在后面，这次重绘仍用旧步数，
     # 下一条 P/D 又可能先碰到旧缓冲，导致“设置里选了 6 步，日志还是 12”。
-    if [ "$(cat $W/appprof.pkg 2>/dev/null)" = home ]; then
-        epd_send ANIM 0
-    else
-        epd_send ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN
-    fi
-    epd_send SET $KFB_CONTRAST $KFB_DITHER $KFB_FLASH $KFB_INVERT $KFB_MODE $KFB_SETTLE ${KFB_LIGHTF:-0} ${KFB_DARKEN:-0}
-    epd_send HOLD ${KFB_HOLD:-70}
-    epd_send_scroll
+    # 拼装单次原子批量写入 FIFO（减少重复 fork）
+    _sa_anim="ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN"
+    [ "$(cat $W/appprof.pkg 2>/dev/null)" = home ] && _sa_anim="ANIM 0"
+    _sa_buf=$(printf '%s\nSET %s %s %s %s %s %s %s %s\nHOLD %s\n%s' \
+        "$_sa_anim" \
+        "$KFB_CONTRAST" "$KFB_DITHER" "$KFB_FLASH" "$KFB_INVERT" "$KFB_MODE" "$KFB_SETTLE" "${KFB_LIGHTF:-0}" "${KFB_DARKEN:-0}" \
+        "${KFB_HOLD:-70}" "$(epd_scroll_lines)")
+    epd_send_batch "$_sa_buf"
     if [ "${KFB_TELBLOCK:-1}" = 0 ]; then touch $X/notelblock; else rm -f $X/notelblock; fi
     # 仅 DNS_MODE 改动时才进容器跑 ndc（避免每次改显示/手势都阻塞命令循环 1–3 秒）
     if [ "$sa_dns_ch" = 1 ] || [ "$DNS_MODE" != "$dns_before" ]; then dns_apply; fi
@@ -503,14 +503,17 @@ dns_apply() {
 
 # 触摸滚动的几条（显示桥 SCROLLDELAY / SCROLLSTYLE / SCROLLWFM 等，docs/legacy-perf.md）。appprof.sh 切换应用时也发
 # （那份文件三个宿主相同：它看到 epd_scroll_lines 才发）。display/epd.c SCROLLWFM 只认 0/1，兼容旧设置里的 a2/du。
+epd_send_batch() {
+    [ -p $X/epd.fifo ] && alive $W/epd.pid || return 1
+    vd_timeout 3 sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$X/epd.fifo"
+}
 epd_scroll_lines() {
     case "${KFB_SCROLLWFM:-0}" in 1|a2) _sw=1 ;; *) _sw=0 ;; esac
     echo "SCROLLDELAY ${KFB_SCROLLDELAY:-500}"; echo "SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}"; echo "SCROLLWFM $_sw"
     echo "MONO ${KFB_MONO:-0}"; echo "MAXDEFER ${KFB_MAXDEFER:-1200}"; echo "FLIPINPUT ${KFB_FLIPINPUT:-2000}"
 }
 epd_send_scroll() {
-    [ -p $X/epd.fifo ] && alive $W/epd.pid || return 0
-    vd_timeout 3 sh -c 'printf "%s\n" "$1" > "$2"' sh "$(epd_scroll_lines)" $X/epd.fifo
+    epd_send_batch "$(epd_scroll_lines)" || return 0
 }
 
 # 每个手势的开关写给 veradroid-input（--gconf）：它在每次触摸开始时看文件有没有变，变了就重读，立即生效
@@ -520,13 +523,26 @@ _gw_boost_khz() {
         ''|*[!0-9]*) echo 0; return 0 ;;
         *) echo "$BOOST_KHZ"; return 0 ;;
     esac
-    _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
+    _gb_sys=${CPU_SYS_DIR:-${CPUFREQ_ROOT:-/sys/devices/system/cpu}}
+    _gb_ncpu=0
+    for _gb_c in "$_gb_sys"/cpu[0-9]*; do
+        [ -d "$_gb_c" ] || continue
+        case "${_gb_c##*/cpu}" in ''|*[!0-9]*) continue ;; esac
+        _gb_ncpu=$((_gb_ncpu + 1))
+    done
+    if [ "$_gb_ncpu" -eq 0 ] && [ -r /proc/cpuinfo ]; then
+        while read -r _gb_k _; do
+            [ "$_gb_k" = processor ] && _gb_ncpu=$((_gb_ncpu + 1))
+        done < /proc/cpuinfo 2>/dev/null
+    fi
+    [ "$_gb_ncpu" -ge 2 ] 2>/dev/null || { echo 0; return 0; }
+    _gb_dir=${CPUFREQ_SYS:-$_gb_sys/cpu0/cpufreq}
     [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
     _gb_max=
     if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
     elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
     case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
-    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    [ "$_gb_max" -le 1500000 ] 2>/dev/null && { echo 0; return 0; }
     _gb_cap=$((_gb_max * 75 / 100))
     _gb_best=0
     if [ -r "$_gb_dir/scaling_available_frequencies" ]; then
@@ -550,6 +566,7 @@ gestures_write() {
       # 触摸加速和拖动信号（SCROLL 1 / 0 给显示桥的触摸滚动方式；KFB_SCROLLDELAY=0 时显示桥自己不理）
       _pp=${PASS_PX:-12}; [ "${FAST_DRAG:-1}" = 0 ] && _pp=0
       echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=$(_gw_boost_khz)"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=$_pp"; echo "FAST_DRAG=${FAST_DRAG:-1}"
+      echo "G_HINT=$([ "${GESTURE_HINT:-all}" = all ] && echo 1 || echo 0)"
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android
       echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; echo "PT_MAP=${PAGE_KEYS_MAP:-volume}"; echo "PT_SWAP=${PAGE_KEYS_SWAP:-0}"; } > "$gw_t" \
         && mv -f "$gw_t" $W/gestures \

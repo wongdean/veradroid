@@ -47,9 +47,6 @@ android_freeze() {
     _nhp=$(cat $W/netheal.pid 2>/dev/null); [ -n "$_nhp" ] && { kill "$_nhp" 2>/dev/null; rm -f $W/netheal.pid; }
     vinput_reset freeze
     rm -f $W/idlefz
-    # sync 不再挡在冻结前面：真机上它要等镜像文件的脏页全部写完（几十秒），屏保 / 返回 Kindle 都被它拖住。
-    # 进程停住以后不会再有新的脏页，放到后台写，结果一样。
-    ( sync ) </dev/null >/dev/null 2>&1 &
     if fz_signal; then
         _sp=$(ns_pids)
         [ -n "$_sp" ] || { t "freeze: signal mode found no container pids"; return 1; }
@@ -60,6 +57,7 @@ android_freeze() {
         echo FROZEN > $FZ/state
         net_pause
         [ "${FREEZE_POWERSAVE:-1}" != 0 ] && { cpu_gov_set powersave 2>/dev/null || true; }
+        ( sync ) </dev/null >/dev/null 2>&1 3>&- &
         return 0
     fi
     wd_release 2>/dev/null
@@ -77,6 +75,7 @@ android_freeze() {
     fi
     net_pause
     [ "${FREEZE_POWERSAVE:-1}" != 0 ] && { cpu_gov_set powersave 2>/dev/null || true; }
+    ( sync ) </dev/null >/dev/null 2>&1 3>&- &
     return 0
 }
 android_thaw() {

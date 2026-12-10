@@ -290,8 +290,17 @@ smooth_apply() {
         *) KFB_SMOOTH=0 ;;
     esac
 }
-epd_send_smooth() { epd_send PACE ${KFB_PACE:-0}; epd_send CLEAN ${KFB_CLEAN:-0}; epd_send REAGL ${KFB_REAGL_MIN:-35}; epd_send SETTLE2 ${KFB_SETTLE2:-40}; epd_send SCROLLDU ${KFB_SCROLLDU:-0}; epd_send IMG ${KFB_IMG:-0}
-    epd_send SCROLLDELAY ${KFB_SCROLLDELAY:-500}; epd_send SCROLLSTYLE ${KFB_SCROLLSTYLE:-1}; epd_send GCN ${KFB_GCN:-0}; epd_send MONO ${KFB_MONO:-0}; epd_send MAXDEFER ${KFB_MAXDEFER:-1200}; epd_send FLIPINPUT ${KFB_FLIPINPUT:-2000}; epd_send TURNHOLD ${KFB_TURNHOLD:-0}; epd_send SCROLLWFM ${KFB_SCROLLWFM:-0}; }
+epd_send_batch() {
+    [ -p $X/epd.fifo ] && alive $W/epd.pid || return 1
+    vd_timeout 3 sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$X/epd.fifo"
+}
+epd_smooth_lines() {
+    printf 'PACE %s\nCLEAN %s\nREAGL %s\nSETTLE2 %s\nSCROLLDU %s\nIMG %s\nSCROLLDELAY %s\nSCROLLSTYLE %s\nGCN %s\nMONO %s\nMAXDEFER %s\nFLIPINPUT %s\nTURNHOLD %s\nSCROLLWFM %s' \
+        "${KFB_PACE:-0}" "${KFB_CLEAN:-0}" "${KFB_REAGL_MIN:-35}" "${KFB_SETTLE2:-40}" "${KFB_SCROLLDU:-0}" "${KFB_IMG:-0}" \
+        "${KFB_SCROLLDELAY:-500}" "${KFB_SCROLLSTYLE:-1}" "${KFB_GCN:-0}" "${KFB_MONO:-0}" "${KFB_MAXDEFER:-1200}" \
+        "${KFB_FLIPINPUT:-2000}" "${KFB_TURNHOLD:-0}" "${KFB_SCROLLWFM:-0}"
+}
+epd_send_smooth() { epd_send_batch "$(epd_smooth_lines)"; }
 
 # 把当前设置写给桌面看（/dev/kfb/settings）
 settings_publish() {
@@ -416,21 +425,21 @@ settings_apply() {
     type ktch_boost_sync >/dev/null 2>&1 && ktch_boost_sync
     # ANIM 必须先于 SET：显示桥收到 SET 会立刻重绘，若 ANIM 在后面，这次重绘仍用旧步数，
     # 下一条 P/D 又可能先碰到旧缓冲，导致“设置里选了 6 步，日志还是 12”。
+    # QPASS 必须跟在 IMG（epd_smooth_lines）之后：epd.c 收到 IMG >0 且 qpass_ms==0 时会自动置 300。
+    # 拼装单次原子批量写入 FIFO（将 20+ 次 fork 压为 1 次）
     [ "${KFB_ANIM_MODE:-0}" != 0 ] && [ "${KFB_SWIPE:-1}" = 0 ] && KFB_SWIPE=2
-    epd_send SWIPEOK ${KFB_SWIPE:-1}
-    if [ "$(cat $W/appprof.pkg 2>/dev/null)" = home ]; then
-        epd_send ANIM 0
-    else
-        epd_send ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN
-    fi
-    epd_send SET $KFB_CONTRAST $KFB_DITHER $KFB_FLASH $KFB_INVERT $KFB_MODE $KFB_SETTLE ${KFB_LIGHTF:-0} ${KFB_DARKEN:-0}
-    epd_send COLOR ${KFB_COLOR:-1}
-    epd_send HOLD ${KFB_HOLD:-70}
-    epd_send_smooth
-    epd_send QPASS ${KFB_QPASS:-0}
+    _sa_anim="ANIM $KFB_ANIM_MODE $KFB_ANIM_DIR $KFB_ANIM_STEPS $KFB_ANIM_MIN"
+    [ "$(cat $W/appprof.pkg 2>/dev/null)" = home ] && _sa_anim="ANIM 0"
+    _sa_pd=
+    case "$KFB_PWRDOWN" in off) _sa_pd="PWRDOWN -1" ;; ''|*[!0-9]*) ;; *) _sa_pd="PWRDOWN $KFB_PWRDOWN" ;; esac
+    _sa_buf=$(printf 'SWIPEOK %s\n%s\nSET %s %s %s %s %s %s %s %s\nCOLOR %s\nHOLD %s\n%s\nQPASS %s' \
+        "${KFB_SWIPE:-1}" "$_sa_anim" \
+        "$KFB_CONTRAST" "$KFB_DITHER" "$KFB_FLASH" "$KFB_INVERT" "$KFB_MODE" "$KFB_SETTLE" "${KFB_LIGHTF:-0}" "${KFB_DARKEN:-0}" \
+        "${KFB_COLOR:-1}" "${KFB_HOLD:-70}" "$(epd_smooth_lines)" "${KFB_QPASS:-0}")
+    [ -n "$_sa_pd" ] && _sa_buf="$_sa_buf
+$_sa_pd"
+    epd_send_batch "$_sa_buf"
     if [ "${KFB_TELBLOCK:-1}" = 0 ]; then touch $X/notelblock; else rm -f $X/notelblock; fi
-    # 面板掉电延时（docs/official-source-review.md 1.1）：数字 = 毫秒；off = 还给驱动原来的值；没设 = 不碰
-    case "$KFB_PWRDOWN" in off) epd_send PWRDOWN -1 ;; ''|*[!0-9]*) ;; *) epd_send PWRDOWN $KFB_PWRDOWN ;; esac
     # 仅 DNS_MODE 改动时才进容器跑 ndc（避免每次改显示/手势都阻塞命令循环 1–3 秒）
     if [ "$sa_dns_ch" = 1 ] || [ "$DNS_MODE" != "$dns_before" ]; then dns_apply; fi
     # 新键（docs/host-settings.md）：立即生效的部分
@@ -505,13 +514,26 @@ _gw_boost_khz() {
         ''|*[!0-9]*) echo 0; return 0 ;;
         *) echo "$BOOST_KHZ"; return 0 ;;
     esac
-    _gb_dir=${CPUFREQ_SYS:-/sys/devices/system/cpu/cpu0/cpufreq}
+    _gb_sys=${CPU_SYS_DIR:-${CPUFREQ_ROOT:-/sys/devices/system/cpu}}
+    _gb_ncpu=0
+    for _gb_c in "$_gb_sys"/cpu[0-9]*; do
+        [ -d "$_gb_c" ] || continue
+        case "${_gb_c##*/cpu}" in ''|*[!0-9]*) continue ;; esac
+        _gb_ncpu=$((_gb_ncpu + 1))
+    done
+    if [ "$_gb_ncpu" -eq 0 ] && [ -r /proc/cpuinfo ]; then
+        while read -r _gb_k _; do
+            [ "$_gb_k" = processor ] && _gb_ncpu=$((_gb_ncpu + 1))
+        done < /proc/cpuinfo 2>/dev/null
+    fi
+    [ "$_gb_ncpu" -ge 2 ] 2>/dev/null || { echo 0; return 0; }
+    _gb_dir=${CPUFREQ_SYS:-$_gb_sys/cpu0/cpufreq}
     [ -r "$_gb_dir/scaling_available_frequencies" ] || _gb_dir=/sys/devices/system/cpu/cpufreq/policy0
     _gb_max=
     if [ -r "$_gb_dir/cpuinfo_max_freq" ]; then read -r _gb_max < "$_gb_dir/cpuinfo_max_freq" 2>/dev/null
     elif [ -r "$_gb_dir/scaling_max_freq" ]; then read -r _gb_max < "$_gb_dir/scaling_max_freq" 2>/dev/null; fi
     case "$_gb_max" in ''|*[!0-9]*) echo 0; return 0 ;; esac
-    [ "$_gb_max" -le 1200000 ] 2>/dev/null && { echo 0; return 0; }
+    [ "$_gb_max" -le 1500000 ] 2>/dev/null && { echo 0; return 0; }
     _gb_cap=$((_gb_max * 75 / 100))
     _gb_best=0
     if [ -r "$_gb_dir/scaling_available_frequencies" ]; then
@@ -532,6 +554,7 @@ gestures_write() {
       echo "G_EDGE_THIRDS=${G_EDGE_THIRDS:-1}"; echo "G_EB_L=${G_EB_L:-appopt}"; echo "G_EB_M=${G_EB_M:-home}"; echo "G_EB_R=${G_EB_R:-back}"
       echo "G_EB_HOLD=${G_EB_HOLD:-switch}"; echo "G_EB_HOLD_MS=${G_EB_HOLD_MS:-500}"
       echo "BOOST_MS=${BOOST_MS:-150}"; echo "BOOST_KHZ=$(_gw_boost_khz)"; echo "SCROLL_PX=${SCROLL_PX:-20}"; echo "PASS_PX=${PASS_PX:-12}"
+      echo "G_HINT=$([ "${GESTURE_HINT:-all}" = all ] && echo 1 || echo 0)"
       cs=; for c in TL:tl TR:tr BL:bl BR:br; do eval "a=\${G_${c%%:*}:-none}"; [ "$a" = none ] || cs="$cs${cs:+,}${c#*:}"; done
       echo "G_CORNERS=${cs:-none}"   # 只有配了动作的角才算手势，别的角的长按照样给 Android
       echo "ROTATE=$(rot_deg)"; echo "AUTO_ROTATE=${KFB_AUTO_ROTATE:-1}"; echo "PT_MAP=${PAGE_KEYS_MAP:-volume}"; echo "PT_SWAP=${PAGE_KEYS_SWAP:-0}"; } > "$gw_t" \
