@@ -295,8 +295,8 @@ epd_send_batch() {
     vd_timeout 3 sh -c 'printf "%s\n" "$1" > "$2"' sh "$1" "$X/epd.fifo"
 }
 epd_smooth_lines() {
-    printf 'PACE %s\nCLEAN %s\nREAGL %s\nSETTLE2 %s\nSCROLLDU %s\nIMG %s\nSCROLLDELAY %s\nSCROLLSTYLE %s\nGCN %s\nMONO %s\nMAXDEFER %s\nFLIPINPUT %s\nTURNHOLD %s\nSCROLLWFM %s' \
-        "${KFB_PACE:-0}" "${KFB_CLEAN:-0}" "${KFB_REAGL_MIN:-35}" "${KFB_SETTLE2:-40}" "${KFB_SCROLLDU:-0}" "${KFB_IMG:-0}" \
+    printf 'PACE %s\nCLEAN %s\nREAGL %s\nSETTLE2 %s\nSCROLLDU %s\nIMG %s\nQPASS %s\nSCROLLDELAY %s\nSCROLLSTYLE %s\nGCN %s\nMONO %s\nMAXDEFER %s\nFLIPINPUT %s\nTURNHOLD %s\nSCROLLWFM %s' \
+        "${KFB_PACE:-0}" "${KFB_CLEAN:-0}" "${KFB_REAGL_MIN:-35}" "${KFB_SETTLE2:-40}" "${KFB_SCROLLDU:-0}" "${KFB_IMG:-0}" "${KFB_QPASS:-0}" \
         "${KFB_SCROLLDELAY:-500}" "${KFB_SCROLLSTYLE:-1}" "${KFB_GCN:-0}" "${KFB_MONO:-0}" "${KFB_MAXDEFER:-1200}" \
         "${KFB_FLIPINPUT:-2000}" "${KFB_TURNHOLD:-0}" "${KFB_SCROLLWFM:-0}"
 }

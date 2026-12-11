@@ -172,11 +172,13 @@ static int g_compact_disabled = 0;
 static int g_last_tick_frozen = 0;
 /* Battery (#134 / PR #72): adaptive tick & /proc scan backoff + Linux inotify sleep.
    Main loop only (unit tests call vdmemd_tick directly with g_adaptive = 0). */
-#define ACTIVE_WINDOW_MS     10000
-#define DEEP_IDLE_WINDOW_MS  30000
-#define IDLE_TICK_MS         1000
-#define DEEP_IDLE_TICK_MS    2500
-#define IDLE_SCAN_MS         2500
+#define ACTIVE_WINDOW_MS     3000
+#define DEEP_IDLE_WINDOW_MS  15000
+#define IDLE_TICK_MS         1500
+#define DEEP_IDLE_TICK_MS    5000
+#define DEEP_IDLE_HI_TICK_MS 8000
+#define ACTIVE_SCAN_MS       2000
+#define IDLE_SCAN_MS         8000
 #define FROZEN_TICK_MS       5000
 static int g_adaptive = 0;
 static int g_adaptive_cli = -1;
@@ -1074,11 +1076,19 @@ static void vdmemd_tick(int64_t now, uint32_t gen, int total_mb,
     int fg_is_third_party = 0;
     read_fg_pkg(fg_pkg, sizeof(fg_pkg));
 
-    /* #134: idle (no touch for ACTIVE_WINDOW_MS): no full /proc walk unless something changed or IDLE_SCAN_MS passed */
+    /* #134: avoid redundant /proc walks when fg is unchanged and RAM is healthy:
+       cap active reading taps to ACTIVE_SCAN_MS (2s) when avail >= 2*emer, and idle to IDLE_SCAN_MS (8s).
+       App switch (fg change) or low RAM scans immediately. */
     int skip_scan = 0;
-    if (g_adaptive && !in_touch_sprint && !g_last_tick_active && g_last_scan_ms > 0 &&
-        now - g_last_scan_ms < IDLE_SCAN_MS && strcmp(fg_pkg, g_last_scan_fg) == 0 && cur_avail_mb >= g_emer_mb)
-        skip_scan = 1;
+    if (g_adaptive && !in_touch_sprint && g_last_scan_ms > 0 &&
+        strcmp(fg_pkg, g_last_scan_fg) == 0 && cur_avail_mb >= g_emer_mb) {
+        if (!g_last_tick_active) {
+            if (now - g_last_scan_ms < IDLE_SCAN_MS)
+                skip_scan = 1;
+        } else if (cur_avail_mb >= g_emer_mb * 2 && now - g_last_scan_ms < ACTIVE_SCAN_MS) {
+            skip_scan = 1;
+        }
+    }
 
     if (skip_scan) {
         /* nothing: the tracked list from the last scan stays; the thrashing guard below still runs */
@@ -1513,9 +1523,10 @@ int main(int argc, char **argv)
             break;
 
         int sleep_ms = g_last_tick_frozen ? FROZEN_TICK_MS : g_interval_ms;
+        int deep_ms = (total_mb > 640) ? DEEP_IDLE_HI_TICK_MS : DEEP_IDLE_TICK_MS;
         if (g_adaptive && !g_last_tick_frozen) {
-            if (g_last_tick_deep_idle && sleep_ms < DEEP_IDLE_TICK_MS)
-                sleep_ms = DEEP_IDLE_TICK_MS;
+            if (g_last_tick_deep_idle && sleep_ms < deep_ms)
+                sleep_ms = deep_ms;
             else if (!g_last_tick_active && sleep_ms < IDLE_TICK_MS)
                 sleep_ms = IDLE_TICK_MS;
         }

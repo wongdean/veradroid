@@ -568,6 +568,7 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
     }
     if (anim_mode == 0) return 0;
     if (vswipe_block()) return 0;   /* #141: a vertical swipe / scroll is never a page turn */
+    if (!one && last_input_ms > 0 && flip_input_ms > 0 && now_ms() - last_input_ms > flip_input_ms) return 0;
     if (anim_steps < 1) anim_steps = 1;
     if (anim_steps > MTK_MAX_SWIPE) anim_steps = MTK_MAX_SWIPE;
     int want = one || ((long)w * h > (long)W * H * anim_min_pct / 100);
@@ -601,6 +602,7 @@ static int imx_swipe_draw(const uint8_t *gray_src, int x, int y, int w, int h, F
 {
     if (g_is_mtk || flash || anim_mode <= 0) return 0;
     if (vswipe_block()) return 0;   /* #141: a vertical swipe / scroll is never a page turn */
+    if (last_input_ms > 0 && flip_input_ms > 0 && now_ms() - last_input_ms > flip_input_ms) return 0;
     if ((long)w * h <= (long)W * H * anim_min_pct / 100) return 0;
     int n = anim_steps / 2;
     if (n < 4) n = 4;
